@@ -173,7 +173,7 @@ func (n *Node) replicator(i int, term uint64, wake chan struct{}) {
 		if r.Term > term {
 			n.serial.Lock()
 			n.mu.Lock()
-			_ = n.observeTermLocked(r.Term)
+			_ = n.observeTerm(r.Term)
 			n.mu.Unlock()
 			n.serial.Unlock()
 			return
@@ -211,75 +211,67 @@ func (n *Node) replicator(i int, term uint64, wake chan struct{}) {
 
 var errMembership = errors.New("raft: wrong cluster or sender")
 
-// AppendEntries handles only peer RPCs. Local proposals never come from
-// the wire, even when the sender names this node.
+// AppendEntries verifies the leader's prefix and durably replaces only conflicting uncommitted entries.
 func (n *Node) AppendEntries(ctx context.Context, a AppendArgs) (AppendReply, error) {
 	if !n.membership.accepts(a.LeaderID, a.ClusterID) {
 		return AppendReply{}, errMembership
 	}
 	n.serial.Lock()
 	defer n.serial.Unlock()
+	n.mu.Lock()
+	defer n.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return AppendReply{}, err
 	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
-
-	// Step down to Follower if the sender has a higher term.
-	if err := n.observeTermLocked(a.Term); err != nil {
+	if err := n.observeTerm(a.Term); err != nil {
 		return AppendReply{}, err
 	}
 	r := AppendReply{Term: n.currentTerm, ClusterID: n.membership.ClusterID, VoterID: n.membership.ID}
-	// Reject stale leaders (a.Term < n.currentTerm); a current Leader exits here.
-	if a.Term == 0 || a.Term < n.currentTerm {
+	if a.Term == 0 || a.Term != n.currentTerm {
 		return r, nil
 	}
-	// Step down if we were still a Candidate in this same term.
 	if n.role != Follower {
 		n.notifyLocked()
 	}
-	// From here on, this node acts as a Follower for Leader a.LeaderID.
 	n.role, n.leaderID, n.lastContact = Follower, a.LeaderID, time.Now()
-	// Log continuity check: follower must have PrevLogIndex with matching PrevLogTerm.
-	// If not, return ConflictIndex so the leader can skip straight back to the divergence point.
-	last := n.lastIndex()
-	if a.PrevLogIndex > last {
-		r.ConflictIndex = last + 1
+
+	prev := a.PrevLogIndex
+	if prev > n.lastIndex() {
+		r.ConflictIndex = n.lastIndex() + 1
 		return r, nil
 	}
-	if conflict := n.log[a.PrevLogIndex].Term; conflict != a.PrevLogTerm {
-		r.ConflictIndex = a.PrevLogIndex
+	if conflict := n.log[prev].Term; conflict != a.PrevLogTerm {
+		r.ConflictIndex = prev
 		for r.ConflictIndex > 1 && n.log[r.ConflictIndex-1].Term == conflict {
 			r.ConflictIndex--
 		}
 		return r, nil
 	}
-	// Validate incoming entries and skip any prefix that already matches our log.
-	prev := a.PrevLogTerm
-	first := len(a.Entries)
+
+	// Check the complete batch before touching disk, including the replacement suffix.
+	matched, term := 0, a.PrevLogTerm
 	for i, e := range a.Entries {
-		idx := a.PrevLogIndex + uint64(i) + 1
-		if !validEntry(e, idx, prev, a.Term) {
+		index := prev + uint64(i) + 1
+		if !validEntry(e, index, term, a.Term) {
 			return r, nil
 		}
-		prev = e.Term
-		if first < len(a.Entries) {
+		term = e.Term
+		if i != matched || index > n.lastIndex() {
 			continue
 		}
-		if idx > last || n.log[idx].Term != e.Term {
-			if idx <= n.commitIndex {
-				return r, nil
-			}
-			first = i
-		} else if n.log[idx] != e {
+		if n.log[index] == e {
+			matched++
+			continue
+		}
+		if index <= n.commitIndex || n.log[index].Term == e.Term {
 			return r, nil
 		}
 	}
-	// Commitment is limited to the matching prefix named by this RPC.
-	end := a.PrevLogIndex + uint64(len(a.Entries))
+	// Delayed heartbeats prove agreement only through their named prefix.
+	end := prev + uint64(len(a.Entries))
 	commit := max(n.commitIndex, min(a.LeaderCommit, end))
-	if first < len(a.Entries) || commit > n.commitIndex {
-		if err := n.persist(commit, a.Entries[first:]...); err != nil {
+	if matched < len(a.Entries) || commit > n.commitIndex {
+		if err := n.persist(commit, a.Entries[matched:]...); err != nil {
 			return r, err
 		}
 	}

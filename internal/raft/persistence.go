@@ -125,9 +125,8 @@ func (n *Node) Term() uint64 { return n.Status().Term }
 // Ready reports whether the node has not been stopped or failed.
 func (n *Node) Ready() bool { return n.ctx.Err() == nil }
 
-// observeTermLocked [ALL ROLES -> FOLLOWER] steps down to Follower, clears
-// votedFor/leaderID, and persists HardState whenever a higher term is seen.
-func (n *Node) observeTermLocked(term uint64) error {
+// observeTerm steps down and persists a higher term before any response.
+func (n *Node) observeTerm(term uint64) error {
 	if !n.Ready() {
 		return n.ctx.Err()
 	}

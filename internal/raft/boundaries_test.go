@@ -128,3 +128,27 @@ func TestRepairAdvancesPerBatch(t *testing.T) {
 	offline.Store(false)
 	await(t, func() bool { return last.Load() == 4 })
 }
+
+func TestReceiverChecksWholeBatchBeforeReplacement(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "raft")
+	n := openTest(t, path, &recordingStore{}, fakeRPC{}, peers...)
+	a := AppendArgs{Term: 1, ClusterID: n.membership.ClusterID, LeaderID: peers[0], Entries: []Entry{{Idx: 1, Term: 1, Op: OpNoop}, {Idx: 2, Term: 1, Op: OpSet, Key: "k", Val: "original"}}, LeaderCommit: 1}
+	if r, err := n.AppendEntries(t.Context(), a); err != nil || !r.Success {
+		t.Fatal(r, err)
+	}
+	a.Term = 2
+	a.Entries[1].Val = "different"
+	if r, err := n.AppendEntries(t.Context(), a); err != nil || r.Success {
+		t.Fatal("accepted conflicting data in same entry term", r, err)
+	}
+	a.Entries[1].Term = 2
+	a.Entries = append(a.Entries, Entry{Idx: 4, Term: 2, Op: OpNoop})
+	if r, err := n.AppendEntries(t.Context(), a); err != nil || r.Success {
+		t.Fatal("accepted gap", r, err)
+	}
+	n.Close()
+	n = openTest(t, path, &recordingStore{}, fakeRPC{}, peers...)
+	if st := n.Status(); st.Term != 2 || st.CommitIndex != 1 || st.LastIndex != 2 || n.log[2].Val != "original" {
+		t.Fatal(st)
+	}
+}

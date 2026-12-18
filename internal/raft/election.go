@@ -99,7 +99,7 @@ func (n *Node) startElection(timeout time.Duration) {
 			defer n.serial.Unlock()
 			n.mu.Lock()
 			defer n.mu.Unlock()
-			if n.observeTermLocked(reply.Term) != nil || !reply.VoteGranted || reply.Term != args.Term || n.currentTerm != args.Term || n.role != Candidate {
+			if n.observeTerm(reply.Term) != nil || !reply.VoteGranted || reply.Term != args.Term || n.currentTerm != args.Term || n.role != Candidate {
 				return
 			}
 			votes[peer] = true
@@ -110,35 +110,27 @@ func (n *Node) startElection(timeout time.Duration) {
 	}
 }
 
-// RequestVote [ALL ROLES -> FOLLOWER] handles an incoming RequestVote RPC from
-// a candidate. It steps down on a higher term, verifies the candidate has not
-// been outvoted this term and has a log at least as up-to-date as ours,
-// persists the vote to HardState, and resets the election timer.
+// RequestVote grants one durable vote per term to a candidate with a current log.
 func (n *Node) RequestVote(ctx context.Context, a VoteArgs) (VoteReply, error) {
 	if !n.membership.accepts(a.CandidateID, a.ClusterID) {
 		return VoteReply{}, errMembership
 	}
 	n.serial.Lock()
 	defer n.serial.Unlock()
+	n.mu.Lock()
+	defer n.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return VoteReply{}, err
 	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if err := n.observeTermLocked(a.Term); err != nil {
+	if err := n.observeTerm(a.Term); err != nil {
 		return VoteReply{}, err
 	}
 	r := VoteReply{Term: n.currentTerm, ClusterID: n.membership.ClusterID, VoterID: n.membership.ID}
-	// Reject stale terms or if we already voted for a different candidate this term.
-	if a.Term == 0 || a.Term < n.currentTerm || (n.votedFor != "" && n.votedFor != a.CandidateID) {
+	fresh := a.LastLogTerm > n.lastTerm() || a.LastLogTerm == n.lastTerm() && a.LastLogIndex >= n.lastIndex()
+	eligible := n.votedFor == "" || n.votedFor == a.CandidateID
+	if a.Term == 0 || a.Term != n.currentTerm || !fresh || !eligible {
 		return r, nil
 	}
-	// Reject if the candidate's log is less up-to-date than ours.
-	last := n.lastIndex()
-	if a.LastLogTerm < n.lastTerm() || (a.LastLogTerm == n.lastTerm() && a.LastLogIndex < last) {
-		return r, nil
-	}
-	// Persist the vote to HardState before granting it so a restart cannot double-vote.
 	if n.votedFor == "" {
 		n.votedFor = a.CandidateID
 		if err := n.persist(n.commitIndex); err != nil {
