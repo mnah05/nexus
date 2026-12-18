@@ -149,6 +149,9 @@ func (n *Node) observeTerm(term uint64, leader string) error {
 			close(done)
 		}
 		clear(n.waiters)
+		if leader == "" {
+			n.resetDeadline()
+		}
 	}
 	n.role, n.leaderID = Follower, leader
 	if term == n.currentTerm {

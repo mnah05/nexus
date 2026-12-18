@@ -153,7 +153,7 @@ type Node struct {
 	role                     Role
 	currentTerm              uint64
 	votedFor, leaderID       string
-	lastContact              time.Time
+	deadline                 time.Time
 	log                      []Entry
 	commitIndex, lastApplied uint64
 

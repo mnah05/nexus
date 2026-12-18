@@ -7,8 +7,7 @@ import (
 	"time"
 )
 
-// Run starts the node's background election loop and records initial contact
-// so a freshly started node waits a full election timeout before campaigning.
+// Run starts the node's single timer and asynchronous commit worker once.
 func (n *Node) Run() {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -16,41 +15,52 @@ func (n *Node) Run() {
 		return
 	}
 	n.running = true
-	n.lastContact = time.Now()
-	n.wg.Go(n.electionLoop)
+	n.resetDeadline()
+	n.wg.Go(n.run)
 	n.wg.Go(n.advanceCommit)
 }
 
-// electionLoop [FOLLOWER/CANDIDATE] runs for the lifetime of the node, waiting
-// a randomized timeout between ElectionMinTime and ElectionMaxTime before
-// checking whether to start an election. Randomization prevents followers from
-// campaigning together.
-func (n *Node) electionLoop() {
+// resetDeadline chooses a fresh election timeout under mu.
+func (n *Node) resetDeadline() {
+	timeout := n.Config.ElectionMinTime
+	if spread := n.Config.ElectionMaxTime - timeout; spread > 0 {
+		timeout += rand.N(spread)
+	}
+	n.deadline = time.Now().Add(timeout)
+}
+
+// run checks randomized election deadlines and sends periodic heartbeats on one ticker.
+func (n *Node) run() {
+	// Several ticks per heartbeat keep randomized elections spread out.
+	ticker := time.NewTicker(max(time.Millisecond, n.Config.HeartbeatInterval/5))
+	defer ticker.Stop()
 	for {
-		timeout := n.Config.ElectionMinTime
-		if spread := n.Config.ElectionMaxTime - timeout; spread > 0 {
-			timeout += rand.N(spread)
-		}
 		select {
 		case <-n.ctx.Done():
 			return
-		case <-time.After(timeout):
+		case now := <-ticker.C:
+			n.mu.Lock()
+			due := !now.Before(n.deadline)
+			leader := n.role == Leader
+			if due && leader {
+				n.deadline = now.Add(n.Config.HeartbeatInterval)
+				n.replicate()
+			}
+			n.mu.Unlock()
+			if due && !leader {
+				n.startElection(now)
+			}
 		}
-		n.startElection(timeout)
 	}
 }
 
-// startElection [FOLLOWER -> CANDIDATE -> LEADER] begins a new term if the
-// node is not already Leader and has not heard from a valid leader within
-// timeout. It votes for itself, persists HardState, fans out RequestVote RPCs,
-// and on quorum transitions to Leader (spawning peer replicators and appending
-// an OpNoop barrier entry).
-func (n *Node) startElection(timeout time.Duration) {
+// startElection persists a self-vote and replicates a current-term no-op after a majority.
+func (n *Node) startElection(now time.Time) {
 	n.serial.Lock()
 	defer n.serial.Unlock()
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if !n.Ready() || n.role == Leader || time.Since(n.lastContact) < timeout {
+	if !n.Ready() || n.role == Leader || now.Before(n.deadline) {
 		return
 	}
 	if n.currentTerm == ^uint64(0) {
@@ -59,52 +69,40 @@ func (n *Node) startElection(timeout time.Duration) {
 	}
 	n.currentTerm++
 	n.role, n.leaderID, n.votedFor = Candidate, "", n.membership.ID
-	n.lastContact = time.Now()
+	n.resetDeadline()
 	if n.persist(n.commitIndex) != nil {
 		return
 	}
 
-	becomeLeader := func() {
+	// Each configured voter gets one request. Count our own vote first.
+	votes := 0
+	countVote := func() {
+		votes++
+		if votes < n.membership.quorum() {
+			return
+		}
+		next := n.lastIndex() + 1
+		if n.persist(n.commitIndex, Entry{Idx: next, Term: n.currentTerm, Op: OpNoop}) != nil {
+			return
+		}
 		n.role, n.leaderID = Leader, n.membership.ID
 		size := len(n.membership.Peers)
 		n.nextIndex, n.matchIndex = make([]uint64, size), make([]uint64, size)
-		n.contact = make([]time.Time, size)
-		n.sending = make([]bool, size)
+		n.contact, n.sending = make([]time.Time, size), make([]bool, size)
 		for i := range n.nextIndex {
-			n.nextIndex[i] = n.lastIndex() + 1
+			n.nextIndex[i] = next
 		}
-		if n.persist(n.commitIndex, Entry{Idx: n.lastIndex() + 1, Term: n.currentTerm, Op: OpNoop}) != nil {
-			return
-		}
+		n.deadline = time.Now().Add(n.Config.HeartbeatInterval)
 		n.replicate()
-		term := n.currentTerm
-		n.wg.Go(func() {
-			tick := time.NewTicker(n.Config.HeartbeatInterval)
-			defer tick.Stop()
-			for {
-				select {
-				case <-n.ctx.Done():
-					return
-				case <-tick.C:
-				}
-				n.mu.Lock()
-				if n.role != Leader || n.currentTerm != term || !n.Ready() {
-					n.mu.Unlock()
-					return
-				}
-				n.replicate()
-				n.mu.Unlock()
-			}
-		})
 	}
-
-	votes := map[string]bool{n.membership.ID: true}
-	if len(votes) >= n.membership.quorum() {
-		becomeLeader()
+	countVote()
+	if n.role != Candidate {
 		return
 	}
-	last := n.lastIndex()
-	args := VoteArgs{ClusterID: n.membership.ClusterID, Term: n.currentTerm, CandidateID: n.membership.ID, LastLogIndex: last, LastLogTerm: n.lastTerm()}
+	args := VoteArgs{
+		ClusterID: n.membership.ClusterID, Term: n.currentTerm, CandidateID: n.membership.ID,
+		LastLogIndex: n.lastIndex(), LastLogTerm: n.lastTerm(),
+	}
 	for _, peer := range n.membership.Peers {
 		n.wg.Go(func() {
 			ctx, cancel := context.WithTimeout(n.ctx, n.Config.RequestTimeout)
@@ -117,12 +115,11 @@ func (n *Node) startElection(timeout time.Duration) {
 			defer n.serial.Unlock()
 			n.mu.Lock()
 			defer n.mu.Unlock()
-			if n.observeTerm(reply.Term, "") != nil || !reply.VoteGranted || reply.Term != args.Term || n.currentTerm != args.Term || n.role != Candidate {
+			if n.observeTerm(reply.Term, "") != nil || n.role != Candidate || n.currentTerm != args.Term {
 				return
 			}
-			votes[peer] = true
-			if len(votes) >= n.membership.quorum() {
-				becomeLeader()
+			if reply.Term == args.Term && reply.VoteGranted {
+				countVote()
 			}
 		})
 	}
@@ -155,7 +152,7 @@ func (n *Node) RequestVote(ctx context.Context, a VoteArgs) (VoteReply, error) {
 			return r, err
 		}
 	}
-	n.lastContact = time.Now()
+	n.resetDeadline()
 	r.VoteGranted = true
 	return r, nil
 }

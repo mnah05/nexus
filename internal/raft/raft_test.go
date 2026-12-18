@@ -101,10 +101,19 @@ func openTest(t *testing.T, path string, s *recordingStore, tr NodeTransport, ot
 	n.Config.HeartbeatInterval = 10 * time.Millisecond
 	return n
 }
+
+// campaign advances the test election to the scheduled deadline without sleeping.
+func campaign(n *Node) {
+	n.mu.Lock()
+	deadline := n.deadline
+	n.mu.Unlock()
+	n.startElection(deadline)
+}
+
 func start(t *testing.T, n *Node) {
 	t.Helper()
 	n.Run()
-	n.startElection(0)
+	campaign(n)
 	await(t, func() bool { return n.Status().Writable })
 }
 
@@ -190,7 +199,7 @@ func TestCloseDrainsRaftRPCs(t *testing.T) {
 			n := openTest(t, filepath.Join(t.TempDir(), "raft"), &recordingStore{}, tr, peers...)
 			n.Config.RequestTimeout = time.Minute
 			n.Run()
-			n.startElection(0)
+			campaign(n)
 			if kind == "proposal" {
 				await(t, func() bool { return n.Status().Writable })
 				go n.Submit(t.Context(), Entry{Op: OpSet, Key: "x"})
@@ -226,7 +235,7 @@ func TestDuplicateAndStaleReplies(t *testing.T) {
 		return r, nil
 	}}
 	n := openTest(t, filepath.Join(t.TempDir(), "raft"), &recordingStore{}, tr, "a:1", "b:2", "c:3", "d:4")
-	n.startElection(0)
+	campaign(n)
 	await(t, func() bool { return replies.Load() == 4 })
 	n.Close()
 	if n.Status().LastIndex != 0 {

@@ -187,7 +187,7 @@ func (n *Node) AppendEntries(ctx context.Context, a AppendArgs) (AppendReply, er
 	if a.Term == 0 || a.Term != n.currentTerm {
 		return r, nil
 	}
-	n.lastContact = time.Now()
+	n.resetDeadline()
 
 	prev := a.PrevLogIndex
 	if prev > n.lastIndex() {
