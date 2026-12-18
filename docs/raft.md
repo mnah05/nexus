@@ -10,7 +10,7 @@
 | [storage.go](../internal/raft/storage.go) | `load` opens and validates the metadata and log before `OpenNode` checks the KV history. |
 | [transport.go](../internal/raft/transport.go) and [HTTP router](../internal/http.go) | Send and receive the two RPC pairs over HTTP. |
 
-See the [cluster guide](raft-election.md) to observe elections locally and the [refactor inventory](slim-raft.md) for the original declarations and checks.
+New to the Raft code? Start with the [3-server mental model and write walkthrough](how-it-works.md#mental-model-three-servers-a-b-c). See the [cluster guide](raft-election.md) to observe elections locally and the [refactor inventory](slim-raft.md) for the original declarations and checks.
 
 ## Restart and recovery
 
