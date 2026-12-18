@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"maps"
 	"reflect"
+	"slices"
+	"time"
 )
 
 // PersistentStore is the durable state machine backed by KV and its WAL.
@@ -82,6 +84,33 @@ func (n *Node) failLocked(err error) error {
 	return err
 }
 
+// Status returns a point-in-time snapshot of the node's consensus state.
+func (n *Node) Status() Status {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	recent := 1
+	for _, p := range n.progress {
+		if time.Since(p.contact) < n.Config.ElectionMaxTime {
+			recent++
+		}
+	}
+	writable := n.Ready() && !n.draining && n.state == Leader && n.termAt(n.applied) == n.currTerm && recent >= n.membership.quorum()
+	return Status{
+		ID: n.membership.ID, Peers: slices.Clone(n.membership.Peers), ClusterID: n.membership.ClusterID,
+		Role: n.state, LeaderID: n.leaderID, Term: n.currTerm, LastIndex: uint64(len(n.logEntries)), CommitIndex: n.commitIndex,
+		AppliedIndex: n.applied, AppliedTerm: n.termAt(n.applied), Writable: writable,
+	}
+}
+
+// IsLeader reports whether this node currently believes it is the leader.
+func (n *Node) IsLeader() bool { return n.Status().Role == Leader }
+
+// LeaderID returns the ID of the current leader, or empty string if unknown.
+func (n *Node) LeaderID() string { return n.Status().LeaderID }
+
+// Term returns the node's current Raft term.
+func (n *Node) Term() uint64 { return n.Status().Term }
+
 // Ready reports whether the node has not been stopped or failed.
 func (n *Node) Ready() bool { return n.ctx.Err() == nil }
 
@@ -145,6 +174,9 @@ func (n *Node) appendLocked(entries []WALEntry) error {
 	return nil
 }
 
+// commitLocked advances commitIndex (on either leader or follower) after
+// persisting it to HardState, then wakes applyLoop. A leader also wakes peer
+// replicators so followers learn the new LeaderCommit on the next AppendEntries.
 func (n *Node) commitLocked(index uint64) error {
 	if index <= n.commitIndex {
 		return nil
@@ -174,6 +206,8 @@ func (n *Node) notifyLocked() {
 	n.changed = make(chan struct{})
 }
 
+// applyLoop runs on both leader and followers to apply newly committed entries
+// to the KV store (and its WAL) in log order.
 func (n *Node) applyLoop() {
 	for {
 		select {
