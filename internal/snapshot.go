@@ -1,10 +1,13 @@
 package internal
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
+	"unicode/utf8"
 )
 
 // Snapshot is the on-disk wire format: a full copy of the key-value map
@@ -72,9 +75,17 @@ func LoadSnapshot[V any](path string) (Snapshot[V], error) {
 		}
 		return Snapshot[V]{}, err
 	}
+	if !utf8.Valid(b) {
+		return Snapshot[V]{}, errors.New("snapshot: invalid UTF-8")
+	}
 	var s Snapshot[V]
-	if err := json.Unmarshal(b, &s); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(b))
+	if err := dec.Decode(&s); err != nil {
 		return Snapshot[V]{}, err
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return Snapshot[V]{}, errors.New("snapshot: trailing data")
 	}
 	if s.Entries == nil {
 		return Snapshot[V]{}, errors.New("snapshot: missing entries")

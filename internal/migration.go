@@ -21,12 +21,18 @@ func readOffline(path string) (Snapshot[string], []WALEntry, error) {
 	if err = syscall.Flock(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB); err != nil {
 		return snap, nil, err
 	}
+	current, statErr := os.Lstat(path)
+	opened, openErr := f.Stat()
+	if statErr != nil || openErr != nil || !os.SameFile(opened, current) || !opened.Mode().IsRegular() {
+		return snap, nil, errors.New("wal: expected a stable regular file")
+	}
 	snap, err = LoadSnapshot[string](path + ".snap")
 	if err != nil {
 		return snap, nil, err
 	}
 	// Legacy csv.Writer emitted literal CRLF inside quoted values and LF
-	// between records. Protect those CR bytes from csv.Reader normalization.
+	// between records. Protect only CRLF inside quoted fields from csv.Reader
+	// normalization so CRLF-terminated records and blank lines parse cleanly.
 	raw, err := io.ReadAll(f)
 	if err != nil {
 		return snap, nil, err
@@ -34,9 +40,52 @@ func readOffline(path string) (Snapshot[string], []WALEntry, error) {
 	if len(raw) > 0 && raw[len(raw)-1] != '\n' {
 		return snap, nil, errors.New("incomplete legacy WAL")
 	}
-	raw = bytes.ReplaceAll(raw, []byte("\r\n"), []byte("\r\r\n"))
+	raw = protectQuotedCRLF(raw)
 	records, err := readRecords(bytes.NewReader(raw))
 	return snap, records, err
+}
+
+func protectQuotedCRLF(raw []byte) []byte {
+	out := make([]byte, 0, len(raw))
+	inQuotes := false
+	fieldStart := true
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if inQuotes {
+			if c == '"' {
+				out = append(out, c)
+				if i+1 < len(raw) && raw[i+1] == '"' {
+					out = append(out, raw[i+1])
+					i++
+				} else {
+					inQuotes = false
+					fieldStart = false
+				}
+			} else if c == '\r' && i+1 < len(raw) && raw[i+1] == '\n' {
+				out = append(out, '\r', '\r', '\n')
+				i++
+			} else {
+				out = append(out, c)
+			}
+			continue
+		}
+		if c == '"' && fieldStart {
+			inQuotes = true
+			fieldStart = false
+			out = append(out, c)
+		} else if c == ',' || c == '\n' {
+			fieldStart = true
+			out = append(out, c)
+		} else if c == '\r' && i+1 < len(raw) && raw[i+1] == '\n' {
+			out = append(out, '\r', '\n')
+			i++
+			fieldStart = true
+		} else {
+			fieldStart = false
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 // ExportLegacy reconstructs standalone state. Raft deployments must upgrade
@@ -55,7 +104,7 @@ func ExportLegacy(path string) (map[string]string, error) {
 		return nil, errors.New("not a standalone snapshot")
 	}
 	for _, e := range records {
-		if e.Term != 0 || e.Op != OpSet && e.Op != OpDel {
+		if e.Term != 0 || (e.Op != OpSet && e.Op != OpDel) || e.Key == "" || (e.Op == OpDel && e.Val != "") {
 			return nil, fmt.Errorf("invalid standalone entry %d", e.Idx)
 		}
 		if e.Idx <= s.LastIdx {

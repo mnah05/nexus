@@ -2,7 +2,9 @@ package raft
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -410,5 +412,232 @@ func TestPersistentVote(t *testing.T) {
 
 	if reply.Term != 5 {
 		t.Fatal("node forgot its persisted term")
+	}
+}
+
+func TestRequestVoteRejectsSelf(t *testing.T) {
+	cfg := Config{
+		ID:        "A",
+		ClusterID: "test-cluster",
+		Peers:     []string{"B", "C"},
+		StatePath: filepath.Join(t.TempDir(), "raft.json"),
+	}
+
+	node, err := OpenNode(cfg, newTestStore(), &testTransport{nodes: make(map[string]*Node)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer node.Stop()
+
+	reply, err := node.RequestVote(VoteArgs{
+		ClusterID:   cfg.ClusterID,
+		Term:        1,
+		CandidateID: "A",
+	})
+	if err == nil {
+		t.Fatal("expected error when CandidateID == n.id")
+	}
+	if reply.VoteGranted {
+		t.Fatal("node must not grant vote to self via RequestVote RPC")
+	}
+}
+
+func TestAppendEntriesRejectsMalformedEntries(t *testing.T) {
+	cases := []struct {
+		name  string
+		entry Entry
+	}{
+		{
+			name:  "OpSet empty key",
+			entry: Entry{Idx: 1, Term: 1, Op: OpSet, Key: "", Val: "v"},
+		},
+		{
+			name:  "OpDel non-empty val",
+			entry: Entry{Idx: 1, Term: 1, Op: OpDel, Key: "k", Val: "v"},
+		},
+		{
+			name:  "OpNoop non-empty key",
+			entry: Entry{Idx: 1, Term: 1, Op: OpNoop, Key: "k", Val: ""},
+		},
+		{
+			name:  "OpNoop non-empty val",
+			entry: Entry{Idx: 1, Term: 1, Op: OpNoop, Key: "", Val: "v"},
+		},
+		{
+			name:  "unknown op",
+			entry: Entry{Idx: 1, Term: 1, Op: OpType("BOGUS"), Key: "k", Val: "v"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Config{
+				ID:        "A",
+				ClusterID: "test-cluster",
+				Peers:     []string{"B", "C"},
+				StatePath: filepath.Join(t.TempDir(), "raft.json"),
+			}
+
+			node, err := OpenNode(cfg, newTestStore(), &testTransport{nodes: make(map[string]*Node)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer node.Stop()
+
+			reply, err := node.AppendEntries(AppendArgs{
+				ClusterID:    cfg.ClusterID,
+				Term:         1,
+				LeaderID:     "B",
+				PrevLogIndex: 0,
+				PrevLogTerm:  0,
+				Entries:      []Entry{tc.entry},
+			})
+			if err == nil {
+				t.Fatalf("expected error for %s, got reply=%+v", tc.name, reply)
+			}
+		})
+	}
+}
+
+func TestAppendEntriesTruncatesUncommittedConflict(t *testing.T) {
+	cfg := Config{
+		ID:        "A",
+		ClusterID: "test-cluster",
+		Peers:     []string{"B", "C"},
+		StatePath: filepath.Join(t.TempDir(), "raft.json"),
+	}
+
+	store := newTestStore()
+	node, err := OpenNode(cfg, store, &testTransport{nodes: make(map[string]*Node)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer node.Stop()
+
+	// Append index 1 (committed) and index 2 (uncommitted, term 1).
+	_, err = node.AppendEntries(AppendArgs{
+		ClusterID:    cfg.ClusterID,
+		Term:         1,
+		LeaderID:     "B",
+		PrevLogIndex: 0,
+		PrevLogTerm:  0,
+		Entries: []Entry{
+			{Idx: 1, Term: 1, Op: OpSet, Key: "k1", Val: "v1"},
+			{Idx: 2, Term: 1, Op: OpSet, Key: "k2", Val: "old"},
+		},
+		LeaderCommit: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Conflicting uncommitted suffix at index 2 (term 2) should replace entry 2.
+	reply, err := node.AppendEntries(AppendArgs{
+		ClusterID:    cfg.ClusterID,
+		Term:         2,
+		LeaderID:     "C",
+		PrevLogIndex: 1,
+		PrevLogTerm:  1,
+		Entries: []Entry{
+			{Idx: 2, Term: 2, Op: OpSet, Key: "k2", Val: "new"},
+		},
+		LeaderCommit: 2,
+	})
+	if err != nil || !reply.Success {
+		t.Fatalf("expected conflict truncation to succeed, err=%v reply=%+v", err, reply)
+	}
+
+	data := store.List()
+	if data["k1"] != "v1" || data["k2"] != "new" {
+		t.Fatalf("unexpected store contents after truncation: %+v", data)
+	}
+
+	// Attempting to overwrite committed entry 1 with a different term must fail.
+	_, err = node.AppendEntries(AppendArgs{
+		ClusterID:    cfg.ClusterID,
+		Term:         3,
+		LeaderID:     "C",
+		PrevLogIndex: 0,
+		PrevLogTerm:  0,
+		Entries: []Entry{
+			{Idx: 1, Term: 3, Op: OpSet, Key: "k1", Val: "corrupt"},
+		},
+	})
+	if err == nil {
+		t.Fatal("expected error when overwriting committed entry")
+	}
+}
+
+func TestRestoreRejectsMalformedEntry(t *testing.T) {
+	cfg := Config{
+		ID:        "A",
+		ClusterID: "test-cluster",
+		Peers:     []string{"B", "C"},
+		StatePath: filepath.Join(t.TempDir(), "raft.json"),
+	}
+
+	state := HardState{
+		NodeID:      cfg.ID,
+		ClusterID:   cfg.ClusterID,
+		CurrentTerm: 1,
+		CommitIndex: 1,
+		Log: []Entry{
+			{Idx: 1, Term: 1, Op: OpType("INVALID"), Key: "k", Val: "v"},
+		},
+	}
+
+	raw, err := json.Marshal(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfg.StatePath, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := OpenNode(cfg, newTestStore(), &testTransport{nodes: make(map[string]*Node)}); err == nil {
+		t.Fatal("expected OpenNode to reject malformed persisted entry")
+	}
+}
+
+func TestRestoreReplaysCommittedUnappliedEntries(t *testing.T) {
+	cfg := Config{
+		ID:        "A",
+		ClusterID: "test-cluster",
+		Peers:     []string{"B", "C"},
+		StatePath: filepath.Join(t.TempDir(), "raft.json"),
+	}
+
+	state := HardState{
+		NodeID:      cfg.ID,
+		ClusterID:   cfg.ClusterID,
+		CurrentTerm: 2,
+		CommitIndex: 2,
+		Log: []Entry{
+			{Idx: 1, Term: 1, Op: OpSet, Key: "a", Val: "1"},
+			{Idx: 2, Term: 2, Op: OpSet, Key: "b", Val: "2"},
+		},
+	}
+
+	raw, err := json.Marshal(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfg.StatePath, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	store := newTestStore()
+	node, err := OpenNode(cfg, store, &testTransport{nodes: make(map[string]*Node)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer node.Stop()
+
+	if store.LastIdx() != 2 {
+		t.Fatalf("expected lastApplied=2, got %d", store.LastIdx())
+	}
+	data := store.List()
+	if data["a"] != "1" || data["b"] != "2" {
+		t.Fatalf("expected replayed entries in store, got %+v", data)
 	}
 }

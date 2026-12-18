@@ -3,7 +3,9 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -27,17 +29,18 @@ func demoConfig(membership raft.Membership, port, path string) bool {
 }
 
 func replaceEnv(existing []string, updates map[string]string) []string {
-	result := make([]string, 0, len(existing)+len(updates))
+	remaining := maps.Clone(updates)
+	result := make([]string, 0, len(existing)+len(remaining))
 	for _, entry := range existing {
 		key, _, _ := strings.Cut(entry, "=")
-		if value, ok := updates[key]; ok {
+		if value, ok := remaining[key]; ok {
 			result = append(result, key+"="+value)
-			delete(updates, key)
+			delete(remaining, key)
 			continue
 		}
 		result = append(result, entry)
 	}
-	for key, value := range updates {
+	for key, value := range remaining {
 		result = append(result, key+"="+value)
 	}
 	return result
@@ -114,8 +117,14 @@ func handleDemoRestartPeer(membership raft.Membership, port string) http.Handler
 		var request struct {
 			Port string `json:"port"`
 		}
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&request); err != nil {
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&request); err != nil {
 			writeDemoJSON(w, http.StatusBadRequest, map[string]string{"error": "bad json: " + err.Error()})
+			return
+		}
+		if err := dec.Decode(&struct{}{}); err != io.EOF {
+			writeDemoJSON(w, http.StatusBadRequest, map[string]string{"error": "bad json: trailing data"})
 			return
 		}
 		portNumber, err := strconv.Atoi(request.Port)
@@ -157,9 +166,15 @@ func startPeerProcess(membership raft.Membership, targetAddress, targetPort stri
 		"NODE_ID": targetAddress,
 		"PEERS":   strings.Join(peers, ","),
 	})
+	stdout, stderr := os.Stdout, os.Stderr
+	logPath := fmt.Sprintf("/tmp/nexus_cluster/n%d.log", portNumber-8000)
+	if logFile, logErr := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644); logErr == nil {
+		stdout, stderr = logFile, logFile
+		defer logFile.Close()
+	}
 	process, err := os.StartProcess(executable, []string{executable, targetWal}, &os.ProcAttr{
 		Env:   env,
-		Files: []*os.File{os.Stdin, os.Stdout, os.Stderr},
+		Files: []*os.File{os.Stdin, stdout, stderr},
 	})
 	if err != nil {
 		return err

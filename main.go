@@ -146,7 +146,9 @@ func waitForStop(serverErr <-chan error, restartSignal <-chan struct{}, shutdown
 	case err := <-serverErr:
 		slog.Error("server error", "error", err)
 		raftNode.Close()
-		_ = kv.Close()
+		if err := kv.Close(); err != nil {
+			slog.Error("kv close error", "error", err)
+		}
 		os.Exit(1)
 		return false
 	case <-restartSignal:
@@ -218,6 +220,9 @@ func resolveConfig(args []string, env func(string) string) (string, string, raft
 	if err != nil {
 		return "", "", raft.Membership{}, err
 	}
+	if _, idPort, err := net.SplitHostPort(m.ID); err != nil || idPort != port {
+		return "", "", raft.Membership{}, fmt.Errorf("NODE_ID port %q does not match PORT %q", idPort, port)
+	}
 	if manifest := env("NEXUS_MEMBERSHIP"); manifest != "" {
 		members, err := raft.LoadDeployment(manifest)
 		if err != nil {
@@ -233,6 +238,8 @@ func resolveConfig(args []string, env func(string) string) (string, string, raft
 // A partially restored directory must never be mistaken for a fresh voter.
 func checkFiles(path string) error {
 	found := 0
+	emptyWALOnly := false
+	hasSnap := false
 	for _, suffix := range []string{"", ".raft", ".snap"} {
 		info, err := os.Lstat(path + suffix)
 		if errors.Is(err, os.ErrNotExist) {
@@ -245,12 +252,19 @@ func checkFiles(path string) error {
 			return fmt.Errorf("expected regular file %s", path+suffix)
 		}
 		if suffix == ".snap" {
+			hasSnap = true
 			if found == 0 {
 				return errors.New("orphan snapshot, restore complete files or migrate offline")
 			}
 		} else {
+			if suffix == "" && info.Size() == 0 {
+				emptyWALOnly = true
+			}
 			found++
 		}
+	}
+	if found == 1 && emptyWALOnly && !hasSnap {
+		return nil
 	}
 	if found != 0 && found != 2 {
 		return errors.New("incomplete KV and Raft files, restore complete files or migrate offline")

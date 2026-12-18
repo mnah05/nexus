@@ -1,12 +1,18 @@
 package internal
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
@@ -22,7 +28,86 @@ const (
 	MaxValLength = 1024 * 1024
 	// MaxBodyBytes limits HTTP request bodies to 8 MB to prevent memory exhaustion.
 	MaxBodyBytes = 8 * 1024 * 1024
+	// maxSmallBodyBytes limits small control/vote JSON bodies to 64 KB.
+	maxSmallBodyBytes = 64 * 1024
+	// statusClientClosedRequest records when a client cancels before a response is written.
+	statusClientClosedRequest = 499
 )
+
+// HasLoneSurrogate reports whether raw JSON bytes contain an unpaired UTF-16
+// surrogate escape (\uD800-\uDFFF) inside a string literal.
+func HasLoneSurrogate(raw []byte) bool {
+	inString := false
+	for i := 0; i < len(raw); i++ {
+		if !inString {
+			if raw[i] == '"' {
+				inString = true
+			}
+			continue
+		}
+		if raw[i] == '"' {
+			inString = false
+			continue
+		}
+		if raw[i] != '\\' {
+			continue
+		}
+		if i+1 >= len(raw) {
+			return false
+		}
+		if raw[i+1] != 'u' {
+			i++
+			continue
+		}
+		if i+6 > len(raw) {
+			return false
+		}
+		u1, err := strconv.ParseUint(string(raw[i+2:i+6]), 16, 16)
+		if err != nil {
+			i += 5
+			continue
+		}
+		if u1 >= 0xDC00 && u1 <= 0xDFFF {
+			return true
+		}
+		if u1 >= 0xD800 && u1 <= 0xDBFF {
+			if i+12 > len(raw) || raw[i+6] != '\\' || raw[i+7] != 'u' {
+				return true
+			}
+			u2, err := strconv.ParseUint(string(raw[i+8:i+12]), 16, 16)
+			if err != nil || u2 < 0xDC00 || u2 > 0xDFFF {
+				return true
+			}
+			i += 11
+			continue
+		}
+		i += 5
+	}
+	return false
+}
+
+func decodeStrictJSON(w http.ResponseWriter, r *http.Request, maxBytes int64, dst any) error {
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		return err
+	}
+	if !utf8.Valid(raw) {
+		return errors.New("invalid UTF-8")
+	}
+	if HasLoneSurrogate(raw) {
+		return errors.New("lone UTF-16 surrogate escape")
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return errors.New("trailing data")
+	}
+	return nil
+}
 
 // writeJSON writes a JSON response with the appropriate Content-Type header.
 func writeJSON(w http.ResponseWriter, statusCode int, data any) {
@@ -63,7 +148,7 @@ func validateVal(val string) error {
 func SlogLoggingMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
-		rw := &statusResponseWriter{ResponseWriter: w, statusCode: http.StatusOK}
+		rw := wrapStatusWriter(w)
 		next.ServeHTTP(rw, r)
 		duration := time.Since(start)
 
@@ -122,6 +207,15 @@ func writeNotLeader(w http.ResponseWriter, leaderID string) {
 	})
 }
 
+func writeRaftError(w http.ResponseWriter, raftNode *raft.Node, err error) {
+	st := raftNode.Status()
+	if (err == nil || errors.Is(err, raft.ErrNotLeader)) && st.Role == raft.Follower && st.LeaderID != "" {
+		writeNotLeader(w, st.LeaderID)
+		return
+	}
+	writeError(w, http.StatusServiceUnavailable, "Raft unavailable")
+}
+
 // NewRouter wires the HTTP API backed by the KV service and recovered Raft node.
 func NewRouter(kv *KV, raftNode *raft.Node) http.Handler {
 	if kv == nil || raftNode == nil || !raftNode.Ready() {
@@ -146,8 +240,8 @@ func NewRouter(kv *KV, raftNode *raft.Node) http.Handler {
 	r.Post("/raft/request-vote", handleRequestVote(raftNode))
 	r.Post("/raft/append-entries", handleAppendEntries(raftNode))
 
-	r.Get("/get", handleGet(kv))
-	r.Get("/list", handleList(kv))
+	r.Get("/get", handleGet(kv, raftNode))
+	r.Get("/list", handleList(kv, raftNode))
 	r.Post("/snapshot", handleSnapshot(kv, raftNode))
 	r.Post("/config/snapshot", handleConfigSnapshot(kv, raftNode))
 	r.Post("/set", handleMutation(raftNode, raft.OpSet))
@@ -219,9 +313,8 @@ func handleRaftStatus(raftNode *raft.Node) http.HandlerFunc {
 
 func handleRequestVote(raftNode *raft.Node) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		r.Body = http.MaxBytesReader(w, r.Body, MaxBodyBytes)
 		var args raft.VoteArgs
-		if err := json.NewDecoder(r.Body).Decode(&args); err != nil {
+		if err := decodeStrictJSON(w, r, maxSmallBodyBytes, &args); err != nil {
 			writeError(w, http.StatusBadRequest, "bad json: "+err.Error())
 			return
 		}
@@ -236,9 +329,8 @@ func handleRequestVote(raftNode *raft.Node) http.HandlerFunc {
 
 func handleAppendEntries(raftNode *raft.Node) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		r.Body = http.MaxBytesReader(w, r.Body, raft.MaxAppendBytes)
 		var args raft.AppendArgs
-		if err := json.NewDecoder(r.Body).Decode(&args); err != nil {
+		if err := decodeStrictJSON(w, r, raft.MaxAppendBytes, &args); err != nil {
 			writeError(w, http.StatusBadRequest, "bad json: "+err.Error())
 			return
 		}
@@ -252,14 +344,18 @@ func handleAppendEntries(raftNode *raft.Node) http.HandlerFunc {
 }
 
 // handleGet serves reads from the local store on both leader and read replicas.
-func handleGet(kv *KV) http.HandlerFunc {
+func handleGet(kv *KV, raftNode *raft.Node) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		GlobalMetrics.IncGet()
+		if !raftNode.Ready() || kv.Closed() {
+			writeError(w, http.StatusServiceUnavailable, "node unavailable")
+			return
+		}
 		key := r.URL.Query().Get("key")
 		if err := validateKey(key); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		GlobalMetrics.IncGet()
 		val, ok := kv.Get(key)
 		if !ok {
 			writeError(w, http.StatusNotFound, "key not found")
@@ -272,8 +368,12 @@ func handleGet(kv *KV) http.HandlerFunc {
 	}
 }
 
-func handleList(kv *KV) http.HandlerFunc {
+func handleList(kv *KV, raftNode *raft.Node) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if !raftNode.Ready() || kv.Closed() {
+			writeError(w, http.StatusServiceUnavailable, "node unavailable")
+			return
+		}
 		GlobalMetrics.IncList()
 		writeJSON(w, http.StatusOK, kv.List())
 	}
@@ -282,15 +382,19 @@ func handleList(kv *KV) http.HandlerFunc {
 func handleSnapshot(kv *KV, raftNode *raft.Node) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if st := raftNode.Status(); st.Role != raft.Leader {
-			writeNotLeader(w, st.LeaderID)
+			writeRaftError(w, raftNode, raft.ErrNotLeader)
 			return
 		}
-		GlobalMetrics.IncSnapshot()
 		if err := kv.Snapshot(); err != nil {
+			if errors.Is(err, ErrClosed) {
+				writeError(w, http.StatusServiceUnavailable, "service is shutting down")
+				return
+			}
 			slog.Error("storage operation failed", "error", err)
 			writeError(w, http.StatusInternalServerError, "storage operation failed")
 			return
 		}
+		GlobalMetrics.IncSnapshot()
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":      true,
 			"message": "snapshot complete",
@@ -301,14 +405,13 @@ func handleSnapshot(kv *KV, raftNode *raft.Node) http.HandlerFunc {
 func handleConfigSnapshot(kv *KV, raftNode *raft.Node) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if st := raftNode.Status(); st.Role != raft.Leader {
-			writeNotLeader(w, st.LeaderID)
+			writeRaftError(w, raftNode, raft.ErrNotLeader)
 			return
 		}
-		r.Body = http.MaxBytesReader(w, r.Body, MaxBodyBytes)
 		var req struct {
 			IntervalSecs *int `json:"interval_secs"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if err := decodeStrictJSON(w, r, maxSmallBodyBytes, &req); err != nil {
 			writeError(w, http.StatusBadRequest, "bad json: "+err.Error())
 			return
 		}
@@ -320,7 +423,15 @@ func handleConfigSnapshot(kv *KV, raftNode *raft.Node) http.HandlerFunc {
 			writeError(w, http.StatusBadRequest, "interval_secs must be >= 0")
 			return
 		}
+		if *req.IntervalSecs > int(math.MaxInt64/int64(time.Second)) {
+			writeError(w, http.StatusBadRequest, "interval_secs is too large")
+			return
+		}
 		if err := kv.SetTiming(time.Duration(*req.IntervalSecs) * time.Second); err != nil {
+			if errors.Is(err, ErrClosed) {
+				writeError(w, http.StatusServiceUnavailable, "service is shutting down")
+				return
+			}
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -333,12 +444,11 @@ func handleConfigSnapshot(kv *KV, raftNode *raft.Node) http.HandlerFunc {
 
 func handleMutation(raftNode *raft.Node, op raft.OpType) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		r.Body = http.MaxBytesReader(w, r.Body, MaxBodyBytes)
 		var req struct {
 			Key string  `json:"key"`
 			Val *string `json:"val"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if err := decodeStrictJSON(w, r, MaxBodyBytes, &req); err != nil {
 			writeError(w, http.StatusBadRequest, "bad json: "+err.Error())
 			return
 		}
@@ -348,7 +458,6 @@ func handleMutation(raftNode *raft.Node, op raft.OpType) http.HandlerFunc {
 		}
 		e := raft.Entry{Op: op, Key: req.Key}
 		if op == raft.OpSet {
-			GlobalMetrics.IncSet()
 			if req.Val == nil {
 				writeError(w, http.StatusBadRequest, "missing required field: val")
 				return
@@ -358,21 +467,20 @@ func handleMutation(raftNode *raft.Node, op raft.OpType) http.HandlerFunc {
 				return
 			}
 			e.Val = *req.Val
-		} else {
-			GlobalMetrics.IncDel()
 		}
 		idx, err := raftNode.Submit(r.Context(), e)
 		if r.Context().Err() != nil {
+			w.WriteHeader(statusClientClosedRequest)
 			return
 		}
 		if err != nil {
-			st := raftNode.Status()
-			if err == raft.ErrNotLeader && st.Role == raft.Follower && st.LeaderID != "" {
-				writeNotLeader(w, st.LeaderID)
-			} else {
-				writeError(w, http.StatusServiceUnavailable, "Raft unavailable")
-			}
+			writeRaftError(w, raftNode, err)
 			return
+		}
+		if op == raft.OpSet {
+			GlobalMetrics.IncSet()
+		} else {
+			GlobalMetrics.IncDel()
 		}
 		resp := map[string]any{"ok": true, "idx": idx, "key": e.Key}
 		if op == raft.OpSet {

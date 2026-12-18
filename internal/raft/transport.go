@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"time"
 )
@@ -88,6 +89,7 @@ func (t *HTTPTransport) post(
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return fmt.Errorf(
 			"raft RPC to %s failed: HTTP %d",
 			peer,
@@ -95,7 +97,17 @@ func (t *HTTPTransport) post(
 		)
 	}
 
-	return json.NewDecoder(resp.Body).Decode(reply)
+	dec := json.NewDecoder(io.LimitReader(resp.Body, MaxAppendBytes))
+	if err := dec.Decode(reply); err != nil {
+		return err
+	}
+
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return fmt.Errorf("trailing data in raft RPC reply from %s", peer)
+	}
+
+	return nil
 }
 
 func (t *HTTPTransport) RequestVote(

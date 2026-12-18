@@ -6,11 +6,29 @@ import (
 	"time"
 )
 
+// validEntry checks structural and operation invariants for a Raft log entry.
+func validEntry(entry Entry) bool {
+	if entry.Idx == 0 || entry.Term == 0 {
+		return false
+	}
+
+	switch entry.Op {
+	case OpSet:
+		return entry.Key != ""
+	case OpDel:
+		return entry.Key != "" && entry.Val == ""
+	case OpNoop:
+		return entry.Key == "" && entry.Val == ""
+	default:
+		return false
+	}
+}
+
 // termAt returns the term of an entry at a given index.
 // Index 0 represents the beginning of an empty log.
 // Caller must hold n.mu.
 func (n *Node) termAt(index uint64) uint64 {
-	if index == 0 {
+	if index == 0 || index > uint64(len(n.log)) {
 		return 0
 	}
 
@@ -90,17 +108,11 @@ func (n *Node) AppendEntries(args AppendArgs) (AppendReply, error) {
 	for i, entry := range args.Entries {
 		expectedIndex := args.PrevLogIndex + uint64(i) + 1
 
-		if entry.Idx != expectedIndex ||
-			entry.Term == 0 ||
+		if !validEntry(entry) ||
+			entry.Idx != expectedIndex ||
 			entry.Term < previousTerm ||
 			entry.Term > args.Term {
 			return reply, fmt.Errorf("invalid log entry")
-		}
-
-		switch entry.Op {
-		case OpSet, OpDel, OpNoop:
-		default:
-			return reply, fmt.Errorf("invalid operation")
 		}
 
 		previousTerm = entry.Term
@@ -135,6 +147,7 @@ func (n *Node) AppendEntries(args AppendArgs) (AppendReply, error) {
 			}
 
 			// Remove the conflicting entry and everything after it.
+			clear(n.log[index-1:])
 			n.log = n.log[:index-1]
 		}
 

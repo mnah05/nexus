@@ -118,3 +118,100 @@ func TestExclusiveWALAcrossSnapshot(t *testing.T) {
 		t.Fatal("lost value")
 	}
 }
+
+func TestWALSpecialBytesRoundTrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store.wal")
+	w, err := OpenWAL(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vals := []string{
+		"a\r\r\nb",
+		"bare\rcr",
+		"line1\nline2",
+		`comma,and"quote"`,
+		"mixed,\r\n\r\r\n\r\n\"end\"",
+	}
+	for i, v := range vals {
+		if err := w.AppendAt(uint64(i+1), OpSet, 1, "k", v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.TruncateBefore(1); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	recovered, err := OpenWAL(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer recovered.Close()
+	entries, err := recovered.ReadAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != len(vals)-1 {
+		t.Fatalf("got %d entries, want %d", len(entries), len(vals)-1)
+	}
+	for i, e := range entries {
+		want := vals[i+1]
+		if e.Idx != uint64(i+2) || e.Val != want {
+			t.Fatalf("entry %d: got (%d, %q), want (%d, %q)", i, e.Idx, e.Val, i+2, want)
+		}
+	}
+}
+
+func TestExportLegacyCRLFRecords(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy.wal")
+	data := "1,SET,0,plain,val\r\n" +
+		"\r\n" +
+		"2,SET,0,quoted,\"line1\r\nline2\"\"end\"\r\n" +
+		"3,SET,0,emptyquote,\"\"\r\n" +
+		"\r\n" +
+		"4,SET,0,crlf,\"a\r\nb\"\r\n"
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ExportLegacy(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{
+		"plain":      "val",
+		"quoted":     "line1\r\nline2\"end",
+		"emptyquote": "",
+		"crlf":       "a\r\nb",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for k, wv := range want {
+		if got[k] != wv {
+			t.Fatalf("key %q: got %q, want %q", k, got[k], wv)
+		}
+	}
+}
+
+func TestExportLegacyRejectsInvalidEntries(t *testing.T) {
+	cases := []struct {
+		name string
+		data string
+	}{
+		{"del with non-empty val", "1,SET,0,k,v\n2,DEL,0,k,extra\n"},
+		{"set with empty key", "1,SET,0,,v\n"},
+		{"set with empty key masked by del", "1,SET,0,,v\n2,DEL,0,,\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "legacy.wal")
+			if err := os.WriteFile(path, []byte(tc.data), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ExportLegacy(path); err == nil {
+				t.Fatalf("expected error for %s", tc.name)
+			}
+		})
+	}
+}

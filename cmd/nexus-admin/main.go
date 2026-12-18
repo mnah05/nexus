@@ -21,6 +21,25 @@ import (
 	"mnah/nexus/internal/raft"
 )
 
+const maxJSONBytes = 64 * 1024 * 1024
+
+func decodeStrictJSON(raw []byte, dst any) error {
+	if !utf8.Valid(raw) {
+		return errors.New("invalid UTF-8")
+	}
+	if internal.HasLoneSurrogate(raw) {
+		return errors.New("lone UTF-16 surrogate escape")
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return errors.New("trailing data")
+	}
+	return nil
+}
+
 func main() {
 	if err := run(os.Args[1:], os.Stdout); err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -43,15 +62,19 @@ func run(args []string, out io.Writer) error {
 		}
 		return json.NewEncoder(out).Encode(data)
 	case len(args) == 3 && (args[0] == "import" || args[0] == "verify"):
+		info, err := os.Stat(args[2])
+		if err != nil {
+			return err
+		}
+		if info.Size() > maxJSONBytes {
+			return fmt.Errorf("input file exceeds %d bytes", maxJSONBytes)
+		}
 		raw, err := os.ReadFile(args[2])
 		if err != nil {
 			return err
 		}
-		if !utf8.Valid(raw) {
-			return errors.New("invalid UTF-8")
-		}
 		var data map[string]string
-		if err = json.Unmarshal(raw, &data); err != nil {
+		if err = decodeStrictJSON(raw, &data); err != nil {
 			return err
 		}
 		if err = internal.ValidateImport(data); err != nil {
@@ -133,7 +156,15 @@ func callJSON(client *http.Client, baseURL, path string, body any, out any) erro
 	}
 	defer res.Body.Close()
 	if res.StatusCode != 200 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
 		return fmt.Errorf("%s returned %s", path, res.Status)
 	}
-	return json.NewDecoder(res.Body).Decode(out)
+	raw, err := io.ReadAll(io.LimitReader(res.Body, maxJSONBytes+1))
+	if err != nil {
+		return err
+	}
+	if int64(len(raw)) > maxJSONBytes {
+		return fmt.Errorf("%s response exceeds %d bytes", path, maxJSONBytes)
+	}
+	return decodeStrictJSON(raw, out)
 }

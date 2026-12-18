@@ -84,9 +84,10 @@ func (n *Node) RequestVote(args VoteArgs) (VoteReply, error) {
 		return reply, n.ctx.Err()
 	}
 
-	// Reject candidates that do not belong to our cluster.
+	// Reject candidates that do not belong to our cluster or ourselves.
 	if args.ClusterID != n.clusterID ||
-		!n.isMember(args.CandidateID) {
+		!n.isMember(args.CandidateID) ||
+		args.CandidateID == n.id {
 		return reply, fmt.Errorf("invalid candidate")
 	}
 

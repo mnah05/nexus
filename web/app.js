@@ -89,6 +89,8 @@
   const searchKeyInput = document.getElementById('searchKeyInput');
   const dataTableBody = document.getElementById('dataTableBody');
 
+  const MAX_LOG_LINES = 200;
+
   // Helper: Append log line to terminal
   function logEvent(badgeType, message) {
     const line = document.createElement('div');
@@ -96,6 +98,9 @@
     const badgeText = badgeType.toUpperCase();
     line.innerHTML = `<span class="badge ${badgeType}">${escapeHtml(badgeText)}</span> ${escapeHtml(message)}`;
     terminalLog.appendChild(line);
+    while (terminalLog.children.length > MAX_LOG_LINES) {
+      terminalLog.firstElementChild.remove();
+    }
     terminalLog.scrollTop = terminalLog.scrollHeight;
   }
 
@@ -104,7 +109,8 @@
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;');
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
   }
 
   function notify(type, title, message, duration = 5000) {
@@ -115,10 +121,17 @@
       <div><div class="toast-title">${escapeHtml(title)}</div><div class="toast-message">${escapeHtml(message)}</div></div>
       <button class="toast-close" type="button" aria-label="Dismiss">x</button>
     `;
-    const close = () => toast.remove();
+    let timerId = null;
+    const close = () => {
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+        timerId = null;
+      }
+      toast.remove();
+    };
     toast.querySelector('.toast-close').addEventListener('click', close);
     toastRegion.appendChild(toast);
-    window.setTimeout(close, duration);
+    timerId = window.setTimeout(close, duration);
   }
 
   function askConfirmation(title, message, confirmLabel = 'Continue', danger = false) {
@@ -314,9 +327,11 @@
   });
 
   // Value type detector
+  const textEncoder = new TextEncoder();
   setValInput.addEventListener('input', () => {
-    const val = setValInput.value.trim();
-    if (!val) {
+    const rawVal = setValInput.value;
+    const val = rawVal.trim();
+    if (!rawVal) {
       valTypeBadge.textContent = 'Auto (String / JSON)';
       return;
     }
@@ -327,7 +342,7 @@
         return;
       } catch {}
     }
-    valTypeBadge.textContent = `String (${val.length} bytes)`;
+    valTypeBadge.textContent = `String (${textEncoder.encode(rawVal).length} bytes)`;
   });
 
   clearConsoleBtn.addEventListener('click', () => {
@@ -469,7 +484,7 @@
 
   // Render Table
   function renderTable(dataMap) {
-    const filter = (searchKeyInput.value || '').toLowerCase().trim();
+    const filter = (searchKeyInput.value || '').toLowerCase();
     const entries = Object.entries(dataMap || {});
     
     const filtered = entries.filter(([k, v]) => {
@@ -514,17 +529,16 @@
       `;
     }
     dataTableBody.innerHTML = html;
-
-    // Attach delete listeners
-    dataTableBody.querySelectorAll('.btn-row-del').forEach(btn => {
-      btn.addEventListener('click', async () => {
-        const key = btn.dataset.key;
-        if (await askConfirmation(`Delete key "${key}"?`, 'This operation cannot be undone.', 'Delete', true)) {
-          await executeDelete(key);
-        }
-      });
-    });
   }
+
+  dataTableBody.addEventListener('click', async (event) => {
+    const btn = event.target.closest('.btn-row-del');
+    if (!btn || !dataTableBody.contains(btn)) return;
+    const key = btn.dataset.key;
+    if (await askConfirmation(`Delete key "${key}"?`, 'This operation cannot be undone.', 'Delete', true)) {
+      await executeDelete(key);
+    }
+  });
 
   searchKeyInput.addEventListener('input', () => {
     renderTable(currentKeysMap);
@@ -533,9 +547,9 @@
   // Execute SET
   setForm.addEventListener('submit', async (e) => {
     e.preventDefault();
-    const key = setKeyInput.value.trim();
+    const key = setKeyInput.value;
     const val = setValInput.value;
-    if (!key) return;
+    if (key.trim() === '') return;
 
     logEvent('system', `Dispatching write key="${key}" to ${targetBaseUrl}...`);
     try {
@@ -608,8 +622,8 @@
 
   // Execute GET
   getBtn.addEventListener('click', async () => {
-    const key = getKeyInput.value.trim();
-    if (!key) return;
+    const key = getKeyInput.value;
+    if (key.trim() === '') return;
 
     logEvent('system', `GET lookup key="${key}" from ${targetBaseUrl}...`);
     const start = performance.now();
@@ -632,7 +646,7 @@
         }
         logEvent('success', `GET "${key}" resolved in ${dur}ms`);
       } else {
-        getStatusCode.textContent = `${res.status} Not Found`;
+        getStatusCode.textContent = `${res.status} ${res.statusText || 'Error'}`;
         getStatusCode.className = 'badge-status error';
         getResultContent.textContent = text;
         logEvent('warn', `GET "${key}" returned ${res.status}`);
@@ -715,12 +729,19 @@
   });
 
   // Refresh All
+  let refreshInFlight = false;
   async function refreshAll() {
-    await Promise.all([
-      pollClusterNodes(),
-      pollMetrics(),
-      pollStoreList()
-    ]);
+    if (refreshInFlight) return;
+    refreshInFlight = true;
+    try {
+      await Promise.all([
+        pollClusterNodes(),
+        pollMetrics(),
+        pollStoreList()
+      ]);
+    } finally {
+      refreshInFlight = false;
+    }
   }
 
   refreshBtn.addEventListener('click', () => {

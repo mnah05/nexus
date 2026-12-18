@@ -116,10 +116,17 @@ func (m *Metrics) Summary(kv *KV) map[string]any {
 // MetricsMiddleware logs and records metrics for each HTTP request.
 func MetricsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		rw := &statusResponseWriter{ResponseWriter: w, statusCode: http.StatusOK}
+		rw := wrapStatusWriter(w)
 		next.ServeHTTP(rw, r)
 		GlobalMetrics.RecordRequest(routeLabel(r), rw.statusCode)
 	})
+}
+
+func wrapStatusWriter(w http.ResponseWriter) *statusResponseWriter {
+	if rw, ok := w.(*statusResponseWriter); ok {
+		return rw
+	}
+	return &statusResponseWriter{ResponseWriter: w, statusCode: http.StatusOK}
 }
 
 type statusResponseWriter struct {

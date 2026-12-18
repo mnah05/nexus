@@ -177,3 +177,33 @@ func TestSnapshotAtomic(t *testing.T) {
 		t.Fatalf("expected snapshot file to exist: %v", err)
 	}
 }
+
+func TestLoadSnapshotRejectsInvalidUTF8AndTrailingGarbage(t *testing.T) {
+	cases := []struct {
+		name string
+		data []byte
+	}{
+		{"invalid utf8", []byte("{\"last_idx\":1,\"entries\":{\"k\":\"\xff\"}}")},
+		{"trailing json object", []byte(`{"last_idx":1,"entries":{"k":"v"}}{}`)},
+		{"trailing garbage", []byte(`{"last_idx":1,"entries":{"k":"v"}} garbage`)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			snapPath := filepath.Join(t.TempDir(), "bad.snap")
+			if err := os.WriteFile(snapPath, tc.data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := LoadSnapshot[string](snapPath); err == nil {
+				t.Fatalf("expected error for %s", tc.name)
+			}
+		})
+	}
+	// Trailing whitespace should still be accepted.
+	okPath := filepath.Join(t.TempDir(), "ok.snap")
+	if err := os.WriteFile(okPath, []byte("{\"last_idx\":1,\"entries\":{\"k\":\"v\"}}\n  "), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if s, err := LoadSnapshot[string](okPath); err != nil || s.Entries["k"] != "v" {
+		t.Fatalf("unexpected error for trailing whitespace: %v %v", s, err)
+	}
+}

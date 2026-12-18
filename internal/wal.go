@@ -128,7 +128,7 @@ func (w *WAL) TruncateBefore(watermark uint64) error {
 	if w.failed != nil {
 		return w.failed
 	}
-	entries, err := w.readAllEntries()
+	size, err := w.walSize()
 	if err != nil {
 		return err
 	}
@@ -136,10 +136,27 @@ func (w *WAL) TruncateBefore(watermark uint64) error {
 		if err := lockWAL(f); err != nil {
 			return err
 		}
+		r := csv.NewReader(io.NewSectionReader(w.file, 0, size))
 		writer := csv.NewWriter(f)
-		for _, e := range entries {
-			if e.Idx > watermark {
-				if err := writer.Write(e.toRecord()); err != nil {
+		var lastIdx uint64
+		for {
+			rec, err := r.Read()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				return err
+			}
+			entry, err := entryFromRecord(rec)
+			if err != nil {
+				return err
+			}
+			if entry.Idx == 0 || (lastIdx > 0 && lastIdx+1 != entry.Idx) {
+				return errors.New("wal: invalid index sequence")
+			}
+			lastIdx = entry.Idx
+			if entry.Idx > watermark {
+				if err := writer.Write(entry.toRecord()); err != nil {
 					return err
 				}
 			}
@@ -186,24 +203,35 @@ func (w *WAL) ReadAll() ([]WALEntry, error) {
 		return nil, ErrClosed
 	}
 	w.writer.Flush()
+	if err := w.writer.Error(); err != nil {
+		return nil, err
+	}
 	return w.readAllEntries()
 }
 
-func (w *WAL) readAllEntries() ([]WALEntry, error) {
+func (w *WAL) walSize() (int64, error) {
 	info, err := w.file.Stat()
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
 	if info.Size() > 0 {
 		var tail [1]byte
 		if _, err := w.file.ReadAt(tail[:], info.Size()-1); err != nil {
-			return nil, err
+			return 0, err
 		}
 		if tail[0] != '\n' {
-			return nil, errors.New("wal: incomplete final record")
+			return 0, errors.New("wal: incomplete final record")
 		}
 	}
-	return readRecords(io.NewSectionReader(w.file, 0, info.Size()))
+	return info.Size(), nil
+}
+
+func (w *WAL) readAllEntries() ([]WALEntry, error) {
+	size, err := w.walSize()
+	if err != nil {
+		return nil, err
+	}
+	return readRecords(io.NewSectionReader(w.file, 0, size))
 }
 
 func readRecords(src io.Reader) ([]WALEntry, error) {

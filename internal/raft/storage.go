@@ -1,10 +1,13 @@
 package raft
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"unicode/utf8"
 )
 
 type HardState struct {
@@ -102,8 +105,21 @@ func loadState(path string) (HardState, error) {
 		return state, err
 	}
 
-	err = json.Unmarshal(data, &state)
-	return state, err
+	if !utf8.Valid(data) {
+		return state, fmt.Errorf("invalid UTF-8 in raft state")
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if err := dec.Decode(&state); err != nil {
+		return state, err
+	}
+
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return state, fmt.Errorf("trailing data in raft state")
+	}
+
+	return state, nil
 }
 
 func (n *Node) restore() error {
@@ -144,12 +160,12 @@ func (n *Node) restore() error {
 		return fmt.Errorf("invalid persisted vote")
 	}
 
-	// Validate log indexes and terms.
+	// Validate log entries, indexes, and terms.
 	var previousTerm uint64
 
 	for i, entry := range n.log {
-		if entry.Idx != uint64(i+1) ||
-			entry.Term == 0 ||
+		if !validEntry(entry) ||
+			entry.Idx != uint64(i+1) ||
 			entry.Term < previousTerm ||
 			entry.Term > n.currTerm {
 			return fmt.Errorf("invalid raft log entry")
