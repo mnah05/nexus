@@ -151,31 +151,12 @@ func (n *Node) HandleAppendEntries(ctx context.Context, a AppendArgs) (AppendRep
 		return r, nil
 	}
 	if conflict := n.termAt(a.PrevLogIndex); conflict != a.PrevLogTerm {
-		r.ConflictIndex = a.PrevLogIndex
-		for r.ConflictIndex > 1 && n.termAt(r.ConflictIndex-1) == conflict {
-			r.ConflictIndex--
-		}
+		r.ConflictIndex = n.firstIndexOfTermLocked(a.PrevLogIndex, conflict)
 		return r, nil
 	}
-	prev := a.PrevLogTerm
-	first := len(a.Entries)
-	for i, e := range a.Entries {
-		idx := a.PrevLogIndex + uint64(i) + 1
-		if !validEntry(e, idx, prev, a.Term) {
-			return r, nil
-		}
-		prev = e.Term
-		if first < len(a.Entries) {
-			continue
-		}
-		if idx > last || n.termAt(idx) != e.Term {
-			if idx <= n.commitIndex {
-				return r, nil
-			}
-			first = i
-		} else if n.logEntries[idx-1] != e {
-			return r, nil
-		}
+	first, ok := n.findAppendStartLocked(a)
+	if !ok {
+		return r, nil
 	}
 	if first < len(a.Entries) {
 		if err := n.appendLocked(a.Entries[first:]); err != nil {
@@ -189,4 +170,36 @@ func (n *Node) HandleAppendEntries(ctx context.Context, a AppendArgs) (AppendRep
 	}
 	r.Success = true
 	return r, nil
+}
+
+func (n *Node) firstIndexOfTermLocked(index, term uint64) uint64 {
+	for index > 1 && n.termAt(index-1) == term {
+		index--
+	}
+	return index
+}
+
+func (n *Node) findAppendStartLocked(a AppendArgs) (int, bool) {
+	last := uint64(len(n.logEntries))
+	prev := a.PrevLogTerm
+	first := len(a.Entries)
+	for i, e := range a.Entries {
+		idx := a.PrevLogIndex + uint64(i) + 1
+		if !validEntry(e, idx, prev, a.Term) {
+			return 0, false
+		}
+		prev = e.Term
+		if first < len(a.Entries) {
+			continue
+		}
+		if idx > last || n.termAt(idx) != e.Term {
+			if idx <= n.commitIndex {
+				return 0, false
+			}
+			first = i
+		} else if n.logEntries[idx-1] != e {
+			return 0, false
+		}
+	}
+	return first, true
 }

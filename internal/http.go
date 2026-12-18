@@ -115,6 +115,13 @@ func CORSMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+func writeNotLeader(w http.ResponseWriter, leaderID string) {
+	writeJSON(w, http.StatusForbidden, map[string]string{
+		"error":  "not leader",
+		"leader": leaderID,
+	})
+}
+
 // NewRouter wires the HTTP API backed by the KV service and recovered Raft node.
 func NewRouter(kv *KV, raftNode *raft.Node) http.Handler {
 	if kv == nil || raftNode == nil || !raftNode.Ready() {
@@ -122,38 +129,54 @@ func NewRouter(kv *KV, raftNode *raft.Node) http.Handler {
 	}
 	r := chi.NewRouter()
 
-	// Core middlewares
 	r.Use(CORSMiddleware)
 	r.Use(middleware.RequestID)
 	r.Use(middleware.Recoverer)
 	r.Use(MetricsMiddleware)
 	r.Use(SlogLoggingMiddleware)
 
-	// Web UI embedded static files and root page
 	fileServer := http.FileServer(http.FS(web.Files))
 	r.Handle("/static/*", http.StripPrefix("/static/", fileServer))
-	r.Get("/", func(w http.ResponseWriter, r *http.Request) {
-		indexData, err := web.Files.ReadFile("index.html")
-		if err != nil {
-			http.Error(w, "index.html not found", http.StatusNotFound)
-			return
-		}
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = w.Write(indexData)
-	})
+	r.Get("/", handleIndex)
+	r.Get("/healthz", handleHealthz(kv, raftNode))
+	r.Get("/readyz", handleReadyz(kv, raftNode))
+	r.Get("/metrics", handleMetrics(kv))
 
-	// Health check endpoint
-	r.Get("/healthz", func(w http.ResponseWriter, r *http.Request) {
+	r.Get("/raft/status", handleRaftStatus(raftNode))
+	r.Post("/raft/request-vote", handleRequestVote(raftNode))
+	r.Post("/raft/append-entries", handleAppendEntries(raftNode))
+
+	r.Get("/get", handleGet(kv))
+	r.Get("/list", handleList(kv))
+	r.Post("/snapshot", handleSnapshot(kv, raftNode))
+	r.Post("/config/snapshot", handleConfigSnapshot(kv, raftNode))
+	r.Post("/set", handleMutation(raftNode, raft.OpSet))
+	r.Post("/del", handleMutation(raftNode, raft.OpDel))
+	return r
+}
+
+func handleIndex(w http.ResponseWriter, r *http.Request) {
+	indexData, err := web.Files.ReadFile("index.html")
+	if err != nil {
+		http.Error(w, "index.html not found", http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = w.Write(indexData)
+}
+
+func handleHealthz(kv *KV, raftNode *raft.Node) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
 		if !raftNode.Ready() || kv.Closed() {
-			writeError(w, 503, "node unavailable")
+			writeError(w, http.StatusServiceUnavailable, "node unavailable")
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"status": "healthy",
-		})
-	})
-	// Readiness check endpoint
-	r.Get("/readyz", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"status": "healthy"})
+	}
+}
+
+func handleReadyz(kv *KV, raftNode *raft.Node) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
 		if !raftNode.Ready() {
 			writeError(w, http.StatusServiceUnavailable, "Raft unavailable")
 			return
@@ -163,30 +186,39 @@ func NewRouter(kv *KV, raftNode *raft.Node) http.Handler {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"status": "ready", "writable": raftNode.Status().Writable,
+			"status":   "ready",
+			"writable": raftNode.Status().Writable,
 		})
-	})
-	// Metrics endpoint (returns JSON operational metrics)
-	r.Get("/metrics", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, GlobalMetrics.Summary(kv))
-	})
+	}
+}
 
-	// Raft Consensus Endpoints
-	// GET /raft/status returns current cluster state of this node
-	r.Get("/raft/status", func(w http.ResponseWriter, r *http.Request) {
+func handleMetrics(kv *KV) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, GlobalMetrics.Summary(kv))
+	}
+}
+
+func handleRaftStatus(raftNode *raft.Node) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
 		st := raftNode.Status()
 		writeJSON(w, http.StatusOK, map[string]any{
-			"id":     st.ID,
-			"role":   st.Role.String(),
-			"term":   st.Term,
-			"leader": st.LeaderID,
-			"peers":  st.Peers, "cluster_id": st.ClusterID, "writable": st.Writable,
-			"last_index": st.LastIndex, "commit_index": st.CommitIndex, "applied_index": st.AppliedIndex, "applied_term": st.AppliedTerm,
+			"id":            st.ID,
+			"role":          st.Role.String(),
+			"term":          st.Term,
+			"leader":        st.LeaderID,
+			"peers":         st.Peers,
+			"cluster_id":    st.ClusterID,
+			"writable":      st.Writable,
+			"last_index":    st.LastIndex,
+			"commit_index":  st.CommitIndex,
+			"applied_index": st.AppliedIndex,
+			"applied_term":  st.AppliedTerm,
 		})
-	})
+	}
+}
 
-	// POST /raft/request-vote handles incoming vote requests from candidates
-	r.Post("/raft/request-vote", func(w http.ResponseWriter, r *http.Request) {
+func handleRequestVote(raftNode *raft.Node) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
 		r.Body = http.MaxBytesReader(w, r.Body, MaxBodyBytes)
 		var args raft.RequestArgs
 		if err := json.NewDecoder(r.Body).Decode(&args); err != nil {
@@ -199,10 +231,11 @@ func NewRouter(kv *KV, raftNode *raft.Node) http.Handler {
 			return
 		}
 		writeJSON(w, http.StatusOK, reply)
-	})
+	}
+}
 
-	// POST /raft/append-entries handles incoming heartbeats from the leader
-	r.Post("/raft/append-entries", func(w http.ResponseWriter, r *http.Request) {
+func handleAppendEntries(raftNode *raft.Node) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
 		r.Body = http.MaxBytesReader(w, r.Body, raft.MaxAppendBytes)
 		var args raft.AppendArgs
 		if err := json.NewDecoder(r.Body).Decode(&args); err != nil {
@@ -215,45 +248,43 @@ func NewRouter(kv *KV, raftNode *raft.Node) http.Handler {
 			return
 		}
 		writeJSON(w, http.StatusOK, reply)
-	})
+	}
+}
 
-	// GET /get?key=foo (Serves reads on both Leader and Read Replicas!)
-	r.Get("/get", func(w http.ResponseWriter, r *http.Request) {
+// handleGet serves reads from the local store on both leader and read replicas.
+func handleGet(kv *KV) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
 		GlobalMetrics.IncGet()
 		key := r.URL.Query().Get("key")
 		if err := validateKey(key); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-
 		val, ok := kv.Get(key)
 		if !ok {
 			writeError(w, http.StatusNotFound, "key not found")
 			return
 		}
-
 		writeJSON(w, http.StatusOK, map[string]string{
 			"key": key,
 			"val": val,
 		})
-	})
+	}
+}
 
-	// GET /list (Serves reads on both Leader and Read Replicas!)
-	r.Get("/list", func(w http.ResponseWriter, r *http.Request) {
+func handleList(kv *KV) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
 		GlobalMetrics.IncList()
 		writeJSON(w, http.StatusOK, kv.List())
-	})
+	}
+}
 
-	// POST /snapshot (Leader only!)
-	r.Post("/snapshot", func(w http.ResponseWriter, r *http.Request) {
+func handleSnapshot(kv *KV, raftNode *raft.Node) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
 		if !raftNode.IsLeader() {
-			writeJSON(w, http.StatusForbidden, map[string]any{
-				"error":  "not leader",
-				"leader": raftNode.LeaderID(),
-			})
+			writeNotLeader(w, raftNode.LeaderID())
 			return
 		}
-
 		GlobalMetrics.IncSnapshot()
 		if err := kv.Snapshot(); err != nil {
 			slog.Error("storage operation failed", "error", err)
@@ -264,18 +295,15 @@ func NewRouter(kv *KV, raftNode *raft.Node) http.Handler {
 			"ok":      true,
 			"message": "snapshot complete",
 		})
-	})
+	}
+}
 
-	// POST /config/snapshot sets the interval; {"interval_secs": 0} disables it.
-	r.Post("/config/snapshot", func(w http.ResponseWriter, r *http.Request) {
+func handleConfigSnapshot(kv *KV, raftNode *raft.Node) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
 		if !raftNode.IsLeader() {
-			writeJSON(w, http.StatusForbidden, map[string]any{
-				"error":  "not leader",
-				"leader": raftNode.LeaderID(),
-			})
+			writeNotLeader(w, raftNode.LeaderID())
 			return
 		}
-
 		r.Body = http.MaxBytesReader(w, r.Body, MaxBodyBytes)
 		var req struct {
 			IntervalSecs *int `json:"interval_secs"`
@@ -292,7 +320,6 @@ func NewRouter(kv *KV, raftNode *raft.Node) http.Handler {
 			writeError(w, http.StatusBadRequest, "interval_secs must be >= 0")
 			return
 		}
-
 		if err := kv.SetTiming(time.Duration(*req.IntervalSecs) * time.Second); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
@@ -301,59 +328,56 @@ func NewRouter(kv *KV, raftNode *raft.Node) http.Handler {
 			"ok":            true,
 			"interval_secs": *req.IntervalSecs,
 		})
-	})
-
-	mutation := func(op raft.OpType) http.HandlerFunc {
-		return func(w http.ResponseWriter, r *http.Request) {
-			r.Body = http.MaxBytesReader(w, r.Body, MaxBodyBytes)
-			var req struct {
-				Key string  `json:"key"`
-				Val *string `json:"val"`
-			}
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-				writeError(w, 400, "bad json: "+err.Error())
-				return
-			}
-			if err := validateKey(req.Key); err != nil {
-				writeError(w, 400, err.Error())
-				return
-			}
-			e := raft.WALEntry{Op: op, Key: req.Key}
-			if op == raft.OpSet {
-				GlobalMetrics.IncSet()
-				if req.Val == nil {
-					writeError(w, 400, "missing required field: val")
-					return
-				}
-				if err := validateVal(*req.Val); err != nil {
-					writeError(w, 400, err.Error())
-					return
-				}
-				e.Val = *req.Val
-			} else {
-				GlobalMetrics.IncDel()
-			}
-			idx, err := raftNode.ReplicateEntry(r.Context(), e)
-			if r.Context().Err() != nil {
-				return
-			}
-			if err != nil {
-				st := raftNode.Status()
-				if err == raft.ErrNotLeader && st.Role == raft.Follower && st.LeaderID != "" {
-					writeJSON(w, 403, map[string]string{"error": "not leader", "leader": st.LeaderID})
-				} else {
-					writeError(w, 503, "Raft unavailable")
-				}
-				return
-			}
-			resp := map[string]any{"ok": true, "idx": idx, "key": e.Key}
-			if op == raft.OpSet {
-				resp["val"] = e.Val
-			}
-			writeJSON(w, 200, resp)
-		}
 	}
-	r.Post("/set", mutation(raft.OpSet))
-	r.Post("/del", mutation(raft.OpDel))
-	return r
+}
+
+func handleMutation(raftNode *raft.Node, op raft.OpType) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		r.Body = http.MaxBytesReader(w, r.Body, MaxBodyBytes)
+		var req struct {
+			Key string  `json:"key"`
+			Val *string `json:"val"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, "bad json: "+err.Error())
+			return
+		}
+		if err := validateKey(req.Key); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		e := raft.WALEntry{Op: op, Key: req.Key}
+		if op == raft.OpSet {
+			GlobalMetrics.IncSet()
+			if req.Val == nil {
+				writeError(w, http.StatusBadRequest, "missing required field: val")
+				return
+			}
+			if err := validateVal(*req.Val); err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			e.Val = *req.Val
+		} else {
+			GlobalMetrics.IncDel()
+		}
+		idx, err := raftNode.ReplicateEntry(r.Context(), e)
+		if r.Context().Err() != nil {
+			return
+		}
+		if err != nil {
+			st := raftNode.Status()
+			if err == raft.ErrNotLeader && st.Role == raft.Follower && st.LeaderID != "" {
+				writeNotLeader(w, st.LeaderID)
+			} else {
+				writeError(w, http.StatusServiceUnavailable, "Raft unavailable")
+			}
+			return
+		}
+		resp := map[string]any{"ok": true, "idx": idx, "key": e.Key}
+		if op == raft.OpSet {
+			resp["val"] = e.Val
+		}
+		writeJSON(w, http.StatusOK, resp)
+	}
 }

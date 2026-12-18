@@ -16,17 +16,7 @@ import (
 )
 
 func main() {
-	// Initialize structured logger
-	var logHandler slog.Handler = slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{
-		Level: slog.LevelInfo,
-	})
-	if os.Getenv("LOG_FORMAT") == "json" {
-		logHandler = slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
-			Level: slog.LevelInfo,
-		})
-	}
-	logger := slog.New(logHandler)
-	slog.SetDefault(logger)
+	initLogger(os.Getenv("LOG_FORMAT"))
 
 	walPath, port, membership, err := resolveConfig(os.Args[1:], os.Getenv)
 	if err != nil {
@@ -46,14 +36,55 @@ func main() {
 		slog.Error("data preflight", "error", err)
 		os.Exit(1)
 	}
-	nodeID := membership.ID
+
+	kv, raftNode := mustOpenServices(walPath, membership)
+	slog.Info("recovered Raft", "node", membership.ID, "voters", membership.Voters, "cluster_id", membership.ClusterID, "status", raftNode.Status())
+
+	// Admin controls are intentionally local-demo oriented. They let the UI
+	// stop a node to exercise elections and restart it without losing its WAL.
+	shutdownSignal := make(chan os.Signal, 1)
+	restartSignal := make(chan struct{}, 1)
+	server := newHTTPServer(addr, internal.NewRouter(kv, raftNode))
+	if demo {
+		server.Handler = demoHandler(server.Handler, membership, port, shutdownSignal, restartSignal)
+	}
+
+	signal.Notify(shutdownSignal, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(shutdownSignal)
+
+	serverErr := make(chan error, 1)
+	go func() {
+		slog.Info("nexus kv listening", "addr", addr, "wal", walPath)
+		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serverErr <- err
+		}
+	}()
+
+	raftNode.Run()
+	restart := waitForStop(serverErr, restartSignal, shutdownSignal, raftNode, kv)
+	shutdownGracefully(server, raftNode, kv)
+	if restart {
+		reexecSelf()
+	}
+}
+
+func initLogger(format string) {
+	opts := &slog.HandlerOptions{Level: slog.LevelInfo}
+	var handler slog.Handler = slog.NewTextHandler(os.Stdout, opts)
+	if format == "json" {
+		handler = slog.NewJSONHandler(os.Stdout, opts)
+	}
+	slog.SetDefault(slog.New(handler))
+}
+
+func mustOpenServices(walPath string, membership raft.Membership) (*internal.KV, *raft.Node) {
 	kv, err := internal.NewKV(walPath)
 	if err != nil {
 		slog.Error("KV recovery failed", "error", err)
 		os.Exit(1)
 	}
-	cfg := raft.DefaultConfig(nodeID, membership.Peers)
-	raftNode, err := raft.OpenNode(context.Background(), nodeID, membership.Peers, kv, raft.NewHTTPTransport(cfg.RequestTimeout), walPath+".raft")
+	cfg := raft.DefaultConfig(membership.ID, membership.Peers)
+	raftNode, err := raft.OpenNode(context.Background(), membership.ID, membership.Peers, kv, raft.NewHTTPTransport(cfg.RequestTimeout), walPath+".raft")
 	if err != nil {
 		kv.Close()
 		slog.Error("Raft recovery failed", "error", err)
@@ -65,55 +96,38 @@ func main() {
 		slog.Error("starting snapshots", "error", err)
 		os.Exit(1)
 	}
-	slog.Info("recovered Raft", "node", nodeID, "voters", membership.Voters, "cluster_id", membership.ClusterID, "status", raftNode.Status())
+	return kv, raftNode
+}
 
-	// Admin controls are intentionally local-demo oriented. They let the UI
-	// stop a node to exercise elections and restart it without losing its WAL.
-	shutdownSignal := make(chan os.Signal, 1)
-	restartSignal := make(chan struct{}, 1)
-
-	server := &http.Server{
+func newHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
 		Addr:              addr,
-		Handler:           internal.NewRouter(kv, raftNode),
+		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
+}
 
-	if demo {
-		server.Handler = demoHandler(server.Handler, membership, port, shutdownSignal, restartSignal)
-	}
-
-	// Channel to catch OS termination signals
-	signal.Notify(shutdownSignal, os.Interrupt, syscall.SIGTERM)
-	defer signal.Stop(shutdownSignal)
-
-	// Start server in background goroutine
-	serverErr := make(chan error, 1)
-	go func() {
-		slog.Info("nexus kv listening", "addr", addr, "wal", walPath)
-		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			serverErr <- err
-		}
-	}()
-
-	raftNode.Run()
-	restart := false
+func waitForStop(serverErr <-chan error, restartSignal <-chan struct{}, shutdownSignal <-chan os.Signal, raftNode *raft.Node, kv *internal.KV) bool {
 	select {
 	case err := <-serverErr:
 		slog.Error("server error", "error", err)
 		raftNode.Close()
 		_ = kv.Close()
 		os.Exit(1)
+		return false
 	case <-restartSignal:
-		restart = true
+		return true
 	case sig := <-shutdownSignal:
 		slog.Info("shutdown signal received", "signal", sig.String())
+		return false
 	}
+}
 
+func shutdownGracefully(server *http.Server, raftNode *raft.Node, kv *internal.KV) {
 	raftNode.Drain()
-	// Graceful shutdown context with 10s timeout
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -135,14 +149,15 @@ func main() {
 	}
 
 	slog.Info("graceful shutdown complete")
-	if restart {
-		executable, err := os.Executable()
-		if err == nil {
-			err = syscall.Exec(executable, os.Args, os.Environ())
-		}
-		slog.Error("node restart failed", "error", err)
-		os.Exit(1)
+}
+
+func reexecSelf() {
+	executable, err := os.Executable()
+	if err == nil {
+		err = syscall.Exec(executable, os.Args, os.Environ())
 	}
+	slog.Error("node restart failed", "error", err)
+	os.Exit(1)
 }
 
 func resolveConfig(args []string, env func(string) string) (string, string, raft.Membership, error) {

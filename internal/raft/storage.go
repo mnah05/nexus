@@ -56,25 +56,39 @@ func decodeRecord(line []byte, v any) error {
 	return json.Unmarshal(data, v)
 }
 
-func openStorage(path string, m Membership, applied uint64) (*fileStorage, HardState, []WALEntry, error) {
+func readOrInitHardState(path string, m Membership, applied uint64) (HardState, bool, error) {
 	var h HardState
 	raw, err := os.ReadFile(path)
-	fresh := errors.Is(err, os.ErrNotExist)
+	if errors.Is(err, os.ErrNotExist) {
+		if applied != 0 {
+			return h, false, errors.New("raft: existing KV data lacks Raft history; restore matching Raft files or use a fresh data path")
+		}
+		h.NodeID, h.Version, h.Voters = m.ID, FormatVersion, m.Voters
+		return h, true, nil
+	}
+	if err != nil {
+		return h, false, err
+	}
+	if err = decodeRecord(raw, &h); err != nil {
+		return h, false, fmt.Errorf("raft: invalid hard state: %w", err)
+	}
+	if h.Version != FormatVersion {
+		return h, false, fmt.Errorf("raft: unsupported metadata version %d, offline upgrade required", h.Version)
+	}
+	if !slices.Equal(h.Voters, m.Voters) || h.NodeID != m.ID || !h.validVote() || applied > h.CommitIndex {
+		return h, false, fmt.Errorf("raft: inconsistent state or membership for %q (stored node %q, applied %d, committed %d)", m.ID, h.NodeID, applied, h.CommitIndex)
+	}
+	return h, false, nil
+}
+
+func openStorage(path string, m Membership, applied uint64) (*fileStorage, HardState, []WALEntry, error) {
+	h, fresh, err := readOrInitHardState(path, m, applied)
+	if err != nil {
+		return nil, h, nil, err
+	}
 	flags := os.O_RDWR | os.O_APPEND
 	if fresh {
-		if applied != 0 {
-			return nil, h, nil, errors.New("raft: existing KV data lacks Raft history; restore matching Raft files or use a fresh data path")
-		}
 		flags |= os.O_CREATE | os.O_EXCL
-		h.NodeID, h.Version, h.Voters = m.ID, FormatVersion, m.Voters
-	} else if err != nil {
-		return nil, h, nil, err
-	} else if err = decodeRecord(raw, &h); err != nil {
-		return nil, h, nil, fmt.Errorf("raft: invalid hard state: %w", err)
-	} else if h.Version != FormatVersion {
-		return nil, h, nil, fmt.Errorf("raft: unsupported metadata version %d, offline upgrade required", h.Version)
-	} else if !slices.Equal(h.Voters, m.Voters) || h.NodeID != m.ID || !h.validVote() || applied > h.CommitIndex {
-		return nil, h, nil, fmt.Errorf("raft: inconsistent state or membership for %q (stored node %q, applied %d, committed %d)", m.ID, h.NodeID, applied, h.CommitIndex)
 	}
 	f, err := os.OpenFile(path+".log", flags, 0600)
 	if err != nil {

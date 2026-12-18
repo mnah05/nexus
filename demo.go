@@ -44,17 +44,39 @@ func replaceEnv(existing []string, updates map[string]string) []string {
 func demoHandler(baseHandler http.Handler, membership raft.Membership, port string, shutdownSignal chan<- os.Signal, restartSignal chan<- struct{}) http.Handler {
 	adminHandler := http.NewServeMux()
 	adminHandler.HandleFunc("GET /admin/demo", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(demoPorts)
+		writeDemoJSON(w, http.StatusOK, demoPorts)
 	})
-	adminHandler.HandleFunc("/admin/shutdown", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			w.Header().Set("Allow", http.MethodPost)
-			w.WriteHeader(http.StatusMethodNotAllowed)
+	adminHandler.HandleFunc("/admin/shutdown", handleDemoShutdown(shutdownSignal))
+	adminHandler.HandleFunc("/admin/restart", handleDemoRestart(restartSignal))
+	adminHandler.HandleFunc("/admin/restart-peer", handleDemoRestartPeer(membership, port))
+
+	mux := http.NewServeMux()
+	mux.Handle("/admin/", internal.CORSMiddleware(adminHandler))
+	mux.Handle("/", baseHandler)
+	return mux
+}
+
+func requirePost(w http.ResponseWriter, r *http.Request) bool {
+	if r.Method == http.MethodPost {
+		return true
+	}
+	w.Header().Set("Allow", http.MethodPost)
+	w.WriteHeader(http.StatusMethodNotAllowed)
+	return false
+}
+
+func writeDemoJSON(w http.ResponseWriter, status int, data any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(data)
+}
+
+func handleDemoShutdown(shutdownSignal chan<- os.Signal) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !requirePost(w, r) {
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		writeDemoJSON(w, http.StatusOK, map[string]any{
 			"ok":      true,
 			"message": "node shutting down",
 		})
@@ -62,15 +84,15 @@ func demoHandler(baseHandler http.Handler, membership raft.Membership, port stri
 		case shutdownSignal <- syscall.SIGTERM:
 		default:
 		}
-	})
-	adminHandler.HandleFunc("/admin/restart", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			w.Header().Set("Allow", http.MethodPost)
-			w.WriteHeader(http.StatusMethodNotAllowed)
+	}
+}
+
+func handleDemoRestart(restartSignal chan<- struct{}) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !requirePost(w, r) {
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		writeDemoJSON(w, http.StatusOK, map[string]any{
 			"ok":      true,
 			"message": "node restarting",
 		})
@@ -78,11 +100,12 @@ func demoHandler(baseHandler http.Handler, membership raft.Membership, port stri
 		case restartSignal <- struct{}{}:
 		default:
 		}
-	})
-	adminHandler.HandleFunc("/admin/restart-peer", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			w.Header().Set("Allow", http.MethodPost)
-			w.WriteHeader(http.StatusMethodNotAllowed)
+	}
+}
+
+func handleDemoRestartPeer(membership raft.Membership, port string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !requirePost(w, r) {
 			return
 		}
 
@@ -90,67 +113,54 @@ func demoHandler(baseHandler http.Handler, membership raft.Membership, port stri
 			Port string `json:"port"`
 		}
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&request); err != nil {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(400)
-			_ = json.NewEncoder(w).Encode(map[string]string{"error": "bad json: " + err.Error()})
+			writeDemoJSON(w, http.StatusBadRequest, map[string]string{"error": "bad json: " + err.Error()})
 			return
 		}
 		portNumber, err := strconv.Atoi(request.Port)
 		if err != nil || !slices.Contains(demoPorts, request.Port) {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusBadRequest)
-			_ = json.NewEncoder(w).Encode(map[string]string{"error": "port must be 8001, 8002, or 8003"})
+			writeDemoJSON(w, http.StatusBadRequest, map[string]string{"error": "port must be 8001, 8002, or 8003"})
 			return
 		}
 		if request.Port == port {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusBadRequest)
-			_ = json.NewEncoder(w).Encode(map[string]string{"error": "use /admin/restart for the current node"})
+			writeDemoJSON(w, http.StatusBadRequest, map[string]string{"error": "use /admin/restart for the current node"})
 			return
 		}
 
 		targetAddress := "localhost:" + request.Port
 		if connection, dialErr := net.DialTimeout("tcp", targetAddress, 150*time.Millisecond); dialErr == nil {
 			_ = connection.Close()
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusConflict)
-			_ = json.NewEncoder(w).Encode(map[string]string{"error": "node is already online"})
+			writeDemoJSON(w, http.StatusConflict, map[string]string{"error": "node is already online"})
 			return
 		}
 
-		peers := slices.DeleteFunc(slices.Clone(membership.Voters), func(id string) bool { return id == targetAddress })
-		targetWal := fmt.Sprintf("/tmp/nexus_cluster/n%d.wal", portNumber-8000)
-		executable, err := os.Executable()
-		if err != nil {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusInternalServerError)
+		if err := startPeerProcess(membership, targetAddress, request.Port, portNumber); err != nil {
 			slog.Error("peer restart failed", "error", err)
-			_ = json.NewEncoder(w).Encode(map[string]string{"error": "peer restart failed"})
+			writeDemoJSON(w, http.StatusInternalServerError, map[string]string{"error": "peer restart failed"})
 			return
 		}
-		env := replaceEnv(os.Environ(), map[string]string{
-			"PORT":    request.Port,
-			"NODE_ID": targetAddress,
-			"PEERS":   strings.Join(peers, ","),
-		})
-		process, err := os.StartProcess(executable, []string{executable, targetWal}, &os.ProcAttr{
-			Env:   env,
-			Files: []*os.File{os.Stdin, os.Stdout, os.Stderr},
-		})
-		if err != nil {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusInternalServerError)
-			slog.Error("peer restart failed", "error", err)
-			_ = json.NewEncoder(w).Encode(map[string]string{"error": "peer restart failed"})
-			return
-		}
-		go func() { _, _ = process.Wait() }()
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "message": "peer restart launched"})
+		writeDemoJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "peer restart launched"})
+	}
+}
+
+func startPeerProcess(membership raft.Membership, targetAddress, targetPort string, portNumber int) error {
+	peers := slices.DeleteFunc(slices.Clone(membership.Voters), func(id string) bool { return id == targetAddress })
+	targetWal := fmt.Sprintf("/tmp/nexus_cluster/n%d.wal", portNumber-8000)
+	executable, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	env := replaceEnv(os.Environ(), map[string]string{
+		"PORT":    targetPort,
+		"NODE_ID": targetAddress,
+		"PEERS":   strings.Join(peers, ","),
 	})
-	mux := http.NewServeMux()
-	mux.Handle("/admin/", internal.CORSMiddleware(adminHandler))
-	mux.Handle("/", baseHandler)
-	return mux
-
+	process, err := os.StartProcess(executable, []string{executable, targetWal}, &os.ProcAttr{
+		Env:   env,
+		Files: []*os.File{os.Stdin, os.Stdout, os.Stderr},
+	})
+	if err != nil {
+		return err
+	}
+	go func() { _, _ = process.Wait() }()
+	return nil
 }
