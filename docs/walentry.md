@@ -15,7 +15,7 @@ Idx,Op,Term,Key,Val
 |---|---|---|
 | `Idx` | uint64 | Monotonic sequence number, starts at 1 |
 | `Op` | string | `SET` or `DEL` (`OpType`) |
-| `Term` | int | Raft-style term, reserved for multi-node use (always 0 today) |
+| `Term` | int | Zero for standalone writes, or the Raft term for replicated writes |
 | `Key` | string | The key being written/deleted |
 | `Val` | string | New value; empty for `DEL` |
 

@@ -9,7 +9,21 @@ A persistent, distributed key-value store built with Go and Raft consensus. It p
 ## Quick Start
 
 ```sh
-make run             # Run one node at http://localhost:8080
+make run
+```
+
+In another terminal, write and read one key:
+
+```sh
+curl -s -X POST localhost:8080/set -H 'Content-Type: application/json' -d '{"key":"color","val":"blue"}'
+curl -s 'localhost:8080/get?key=color'
+```
+
+The write returns `ok`, the log index `idx`, and the key and value. The read returns `{"key":"color","val":"blue"}`. [Follow this request through the code](docs/how-it-works.md).
+
+### Run a three-node cluster
+
+```sh
 make cluster-start   # Start a 3-node cluster on ports 8001-8003
 make open-ui         # Open the cluster dashboard
 make cluster-stop    # Stop the cluster

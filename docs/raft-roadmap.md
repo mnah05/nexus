@@ -13,19 +13,19 @@ This roadmap tracks the design and milestone delivery for Raft consensus, durabi
   - [x] JSON standardized endpoints, input sanitization, and structured logging.
 
 - [x] **Milestone 2: Raft Leader Election Engine**
-  - [x] `NodeState` roles: Follower, Candidate, Leader.
-  - [x] Randomized election timer (150ms–300ms) with background goroutine.
+  - [x] `RaftNodeState` roles: Follower, Candidate, Leader.
+  - [x] Randomized election timer (300–500 ms) with background goroutine.
   - [x] Candidate election flow with parallel `RequestVote` RPC broadcasts.
   - [x] Quorum calculation ($\ge \lfloor N/2 \rfloor + 1$) for election victory.
   - [x] Immediate step-down to Follower upon seeing any higher term.
-  - [x] Periodic 50ms heartbeat loop to suppress follower coup attempts.
+  - [x] Periodic 100 ms heartbeat loop to suppress follower coup attempts.
 
 - [x] **Milestone 3: Primary-Read Replica Routing & Log Replication**
   - [x] Followers reject mutations with HTTP `403 Forbidden` and return current leader's address.
   - [x] Reads (`GET /get`, `GET /list`) served by both Leader and Read Replicas.
-  - [x] Leader replicates mutations (`POST /set`, `POST /del`) inside `AppendEntriesArgs.Entries`.
+  - [x] Leader replicates mutations (`POST /set`, `POST /del`) inside `AppendArgs.Entries`.
   - [x] Followers write replicated entries to their local WAL and apply to memory.
-  - [x] Automated failover in ~200ms when leader crashes; revived leader steps down cleanly.
+  - [x] Automated failover when leader crashes; revived leader steps down cleanly.
   - [x] Leader mutations wait for a majority AppendEntries acknowledgement before being committed and applied.
 
 - [x] **Milestone 4: Embedded Web Dashboard & Tooling**

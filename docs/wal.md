@@ -16,25 +16,7 @@ newlines. No custom binary format to maintain.
 | `OpenWal(path)` | Opens/creates the file with `O_APPEND\|O_CREATE\|O_WRONLY` |
 | `Append(op, term, key, val)` | Writes one record under a mutex, flushes, returns its index |
 | `ReadAll()` | Re-reads every entry from disk (used by recovery) |
-| `Truncate()` | Empties the log and resets indices (used after snapshots) |
+| `AppendAt` | Persist a replicated record at its assigned index |
+| `TruncateBefore` | Remove records through the snapshot index and retain newer writes |
 
-## How an append works
-
-1. Take `w.mu` — all writers serialize here (~3 µs/op total).
-2. Build the `WALEntry` with the next index.
-3. `writer.Write` + `writer.Flush` — pushes bytes to the OS.
-4. Check `writer.Error()` — a failed write returns an error *before* the
-   caller touches the map, so the store never diverges from the log.
-5. Increment `nextIdx`, return it.
-
-## Truncate
-
-`os.Truncate(name, 0)` empties the file; because the handle is `O_APPEND`,
-the next write lands at offset 0 automatically. A fresh `csv.Writer` is
-installed and `nextIdx` resets to 1. Safe only while no appends run —
-the caller (`KV.Snapshot`) holds the KV mutex across the whole operation.
-
-## Known limitation
-
-Flush reaches the OS page cache but never calls `fsync`. Process crashes
-are safe; a power cut can lose the last few entries.
+Ordinary appends flush the CSV writer to the OS page cache. A power loss can therefore lose recent writes.

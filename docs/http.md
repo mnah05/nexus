@@ -4,7 +4,7 @@ Thin chi router that maps REST endpoints onto KV (and optionally Raft)
 methods. No business logic — decode input, call KV/raft, map errors to
 status codes.
 
-`NewRouter(kv, raftNode)` takes the KV service and an optional `*Node`.
+`NewRouter(kv, raftNode)` takes the KV service and an optional `*raft.RaftNode`.
 When `raftNode` is non-nil the `/raft/*` endpoints are registered and
 leader checks gate the mutation routes.
 
@@ -25,14 +25,14 @@ leader checks gate the mutation routes.
 | GET    | `/readyz`           | checks `kv.Closed` | 503 while shutting down |
 | GET    | `/metrics`          | `GlobalMetrics.Summary` | — |
 
-In cluster mode `/set`, `/del`, and `/snapshot` require leadership: a
+In cluster mode `/set`, `/del`, `/snapshot`, and `/config/snapshot` require leadership: a
 follower answers `403` with `{"error":"not leader","leader":"<addr>"}`
-and the leader broadcasts each mutation via `raftNode.ReplicateEntry`.
+while snapshots and interval changes act locally on the leader. Set and delete use `raftNode.ReplicateEntry`.
 
 ## Conventions
 
 - Writes take JSON bodies (`{"key":..., "val":...}`); reads use query params.
-- Successful writes answer `OK <wal index>` — the index tells you the
+- Successful writes return JSON with `ok` and `idx` — the index tells you the
   entry's position in the log, handy for debugging.
 - `/list` responds `application/json`.
 - Interval config uses seconds (`interval_secs`); `0` disables the

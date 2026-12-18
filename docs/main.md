@@ -1,6 +1,6 @@
 # `main.go` — Entry Point
 
-Wiring only; no business logic lives here.
+Configures storage and networking, and handles local demo shutdown and restart requests.
 
 ## What it does
 
@@ -13,13 +13,13 @@ Wiring only; no business logic lives here.
 3. **Resolves the listen address** — `PORT` env var, defaults to `:8080`.
 4. **Optional Raft cluster mode** — enabled by a node ID or peer list
    (`NODE_ID`/`PEERS` env, or `<nodeID>` / `<peer1,peer2>` CLI args):
-   - builds a `Config` with `internal.DefaultConfig(nodeID, peers)`,
-   - wraps peer communication in `internal.NewHTTPTransport(cfg.HTTPTimeout)`,
-   - constructs the node with `internal.New(cfg, transport, kv)`,
+   - builds a `Config` with `raft.DefaultRaftConfig(nodeID, peers)`,
+   - wraps peer communication in `raft.NewHTTPTransport(cfg.RequestTimeout)`,
+   - constructs the node with `raft.NewNode(context.Background(), nodeID, peers, kv, transport)`,
    - starts the election loop with `go raftNode.Run()`.
    `raftNode.Close()` is called on every shutdown/restart path.
 5. **Serves** the chi router from `internal.NewRouter(kv, raftNode)` with
-   `http.ListenAndServe`.
+   `server.ListenAndServe`.
 
 ## Example
 
@@ -27,5 +27,5 @@ Wiring only; no business logic lives here.
 go run .                  # wal.log on :8080
 go run . /data/wal.log    # custom WAL location
 PORT=9090 go run .        # custom port
-go run . n1.wal localhost:8001 localhost:8002,localhost:8003   # raft cluster node
+PORT=8001 go run . n1.wal localhost:8001 localhost:8002,localhost:8003   # raft cluster node
 ```
