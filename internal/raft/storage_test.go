@@ -27,8 +27,8 @@ func TestPersistentVoteAndTerm(t *testing.T) {
 	start(t, n)
 	n.Close()
 	n = openTest(t, path, &recordingStore{}, fakeRPC{}, peers...)
-	if n.Term() != high+1 || n.votedFor != "n:3" || n.IsLeader() || n.Status().AppliedTerm != high+1 {
-		t.Fatal(n.Status())
+	if st := n.Status(); st.Term != high+1 || n.votedFor != "n:3" || st.Role == Leader || st.AppliedTerm != high+1 {
+		t.Fatal(st)
 	}
 	vote.Term = high + 2
 	if r, err := n.RequestVote(t.Context(), vote); err != nil || r.VoteGranted {
@@ -170,15 +170,15 @@ func TestHigherTermHeartbeatPersists(t *testing.T) {
 		return r, nil
 	}}
 	n := openTest(t, path, &recordingStore{}, tr, peers...)
-	n.Config.RequestTimeout = 5 * time.Second
+	n.RequestTimeout = 5 * time.Second
 	start(t, n)
 	if _, err := n.Submit(t.Context(), Entry{Op: OpSet, Key: "k"}); err != nil {
 		t.Fatal(err)
 	}
 	close(release)
-	await(t, func() bool { return n.Term() == 8 && !n.IsLeader() })
+	await(t, func() bool { st := n.Status(); return st.Term == 8 && st.Role != Leader })
 	n.Close()
-	if openTest(t, path, &recordingStore{}, tr, peers...).Term() != 8 {
+	if openTest(t, path, &recordingStore{}, tr, peers...).Status().Term != 8 {
 		t.Fatal("late higher term lost")
 	}
 }

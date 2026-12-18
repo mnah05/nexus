@@ -26,7 +26,7 @@ func (n *Node) Submit(ctx context.Context, e Entry) (uint64, error) {
 		n.mu.Unlock()
 		return 0, errors.New("raft: invalid client command")
 	}
-	wait, cancel := context.WithTimeout(ctx, max(time.Second, 10*n.Config.RequestTimeout))
+	wait, cancel := context.WithTimeout(ctx, max(time.Second, 10*n.RequestTimeout))
 	defer cancel()
 	done := make(chan uint64, 1)
 	// Once persistence begins, cancellation can abandon only the waiter.
@@ -117,7 +117,7 @@ func (n *Node) replicate() {
 			PrevLogIndex: prev, PrevLogTerm: n.log[prev].Term, Entries: entries, LeaderCommit: n.commitIndex,
 		}
 		n.wg.Go(func() {
-			ctx, cancel := context.WithTimeout(n.ctx, n.Config.RequestTimeout)
+			ctx, cancel := context.WithTimeout(n.ctx, n.RequestTimeout)
 			defer cancel()
 			r, err := n.transport.AppendEntries(ctx, peer, a)
 			valid := err == nil && r.VoterID == peer && r.ClusterID == a.ClusterID

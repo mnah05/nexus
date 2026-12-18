@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"maps"
 	"reflect"
-	"slices"
 	"time"
 )
 
@@ -60,7 +59,9 @@ func OpenNode(ctx context.Context, id string, peers []string, kv PersistentStore
 	}
 	ctx, cancel := context.WithCancelCause(ctx)
 	n := &Node{
-		Config: DefaultConfig(id, m.Peers), membership: m, store: kv, transport: tr, storage: disk,
+		ElectionMinTime: 300 * time.Millisecond, ElectionMaxTime: 500 * time.Millisecond,
+		HeartbeatInterval: 100 * time.Millisecond, RequestTimeout: DefaultRequestTimeout,
+		membership: m, store: kv, transport: tr, storage: disk,
 		currentTerm: h.CurrentTerm, votedFor: h.VotedFor, commitIndex: h.CommitIndex, lastApplied: applied, log: append([]Entry{{}}, entries...),
 		ctx: ctx, cancel: cancel, applyWake: make(chan struct{}, 1),
 		commitWake: make(chan struct{}, 1), waiters: make(map[uint64]chan uint64),
@@ -98,43 +99,6 @@ func StateAt(entries []Entry) map[string]string {
 	}
 	return data
 }
-
-func (n *Node) failLocked(err error) error {
-	n.role, n.leaderID = Follower, ""
-	n.cancel(err)
-	n.Config.Log.Error("Raft stopped, restart required", "node", n.membership.ID, "term", n.currentTerm, "commit", n.commitIndex, "applied", n.lastApplied, "error", err)
-	return err
-}
-
-// Status returns a point-in-time snapshot of the node's consensus state.
-func (n *Node) Status() Status {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	recent := 1
-	for _, contact := range n.contact {
-		if time.Since(contact) < n.Config.ElectionMaxTime {
-			recent++
-		}
-	}
-	writable := n.Ready() && !n.draining && n.role == Leader && n.log[n.lastApplied].Term == n.currentTerm && recent >= n.membership.quorum()
-	return Status{
-		ID: n.membership.ID, Peers: slices.Clone(n.membership.Peers), ClusterID: n.membership.ClusterID,
-		Role: n.role, LeaderID: n.leaderID, Term: n.currentTerm, LastIndex: n.lastIndex(), CommitIndex: n.commitIndex,
-		AppliedIndex: n.lastApplied, AppliedTerm: n.log[n.lastApplied].Term, Writable: writable,
-	}
-}
-
-// IsLeader reports whether this node currently believes it is the leader.
-func (n *Node) IsLeader() bool { return n.Status().Role == Leader }
-
-// LeaderID returns the ID of the current leader, or empty string if unknown.
-func (n *Node) LeaderID() string { return n.Status().LeaderID }
-
-// Term returns the node's current Raft term.
-func (n *Node) Term() uint64 { return n.Status().Term }
-
-// Ready reports whether the node has not been stopped or failed.
-func (n *Node) Ready() bool { return n.ctx.Err() == nil }
 
 // observeTerm steps down for a higher term or the current leader and releases displaced clients.
 func (n *Node) observeTerm(term uint64, leader string) error {
@@ -241,30 +205,5 @@ func (n *Node) apply() {
 			}
 		}
 		n.mu.Unlock()
-	}
-}
-
-// Drain rejects new client proposals while allowing in-flight shutdown to proceed.
-func (n *Node) Drain() {
-	n.mu.Lock()
-	n.draining = true
-	n.mu.Unlock()
-}
-
-// Close stops all background loops, waits for in-flight RPCs, and closes storage.
-func (n *Node) Close() {
-	n.mu.Lock()
-	n.cancel(nil)
-	n.role, n.leaderID = Follower, ""
-	n.mu.Unlock()
-	n.wg.Wait()
-	// Also wait for an inbound RPC that is already persisting state.
-	n.serial.Lock()
-	defer n.serial.Unlock()
-	if n.storage != nil {
-		if err := n.storage.Close(); err != nil {
-			n.Config.Log.Error("closing Raft log", "error", err)
-		}
-		n.storage = nil
 	}
 }

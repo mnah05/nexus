@@ -91,8 +91,7 @@ func mustOpenServices(walPath string, membership raft.Membership) (*internal.KV,
 		slog.Error("KV recovery failed", "error", err)
 		os.Exit(1)
 	}
-	cfg := raft.DefaultConfig(membership.ID, membership.Peers)
-	raftNode, err := raft.OpenNode(context.Background(), membership.ID, membership.Peers, kv, raft.NewHTTPTransport(cfg.RequestTimeout), walPath+".raft")
+	raftNode, err := raft.OpenNode(context.Background(), membership.ID, membership.Peers, kv, raft.NewHTTPTransport(raft.DefaultRequestTimeout), walPath+".raft")
 	if err != nil {
 		kv.Close()
 		slog.Error("Raft recovery failed", "error", err)

@@ -96,9 +96,9 @@ func openTest(t *testing.T, path string, s *recordingStore, tr NodeTransport, ot
 		t.Fatal(err)
 	}
 	t.Cleanup(n.Close)
-	n.Config.ElectionMinTime = time.Hour
-	n.Config.ElectionMaxTime = time.Hour
-	n.Config.HeartbeatInterval = 10 * time.Millisecond
+	n.ElectionMinTime = time.Hour
+	n.ElectionMaxTime = time.Hour
+	n.HeartbeatInterval = 10 * time.Millisecond
 	return n
 }
 
@@ -139,7 +139,7 @@ func TestMembership(t *testing.T) {
 		if _, err := n.RequestVote(t.Context(), VoteArgs{Term: 99, CandidateID: test.id, ClusterID: test.cluster}); err == nil {
 			t.Fatal("invalid vote accepted")
 		}
-		if _, err := n.AppendEntries(t.Context(), AppendArgs{Term: 99, LeaderID: test.id, ClusterID: test.cluster}); err == nil || n.Term() != 0 {
+		if _, err := n.AppendEntries(t.Context(), AppendArgs{Term: 99, LeaderID: test.id, ClusterID: test.cluster}); err == nil || n.Status().Term != 0 {
 			t.Fatal("invalid append changed term")
 		}
 	}
@@ -197,7 +197,7 @@ func TestCloseDrainsRaftRPCs(t *testing.T) {
 				},
 			}
 			n := openTest(t, filepath.Join(t.TempDir(), "raft"), &recordingStore{}, tr, peers...)
-			n.Config.RequestTimeout = time.Minute
+			n.RequestTimeout = time.Minute
 			n.Run()
 			campaign(n)
 			if kind == "proposal" {

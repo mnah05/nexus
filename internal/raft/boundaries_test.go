@@ -38,7 +38,7 @@ func TestStepDownReleasesDisplacedWaiter(t *testing.T) {
 		return ack(id, a), nil
 	}}
 	n := openTest(t, filepath.Join(t.TempDir(), "raft"), s, tr, peers...)
-	n.Config.RequestTimeout = 5 * time.Second
+	n.RequestTimeout = 5 * time.Second
 	cmd := Entry{Op: OpSet, Key: "k", Val: "displaced"}
 	if _, err := n.Submit(t.Context(), cmd); !errors.Is(err, ErrNotLeader) {
 		t.Fatal("follower accepted a command", err)

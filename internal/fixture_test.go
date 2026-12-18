@@ -111,11 +111,11 @@ func (c *cluster) open(m *member) {
 		kv.Close()
 		c.t.Fatal(err)
 	}
-	n.Config.HeartbeatInterval = 25 * time.Millisecond
-	n.Config.ElectionMinTime = 180 * time.Millisecond
-	n.Config.ElectionMaxTime = 380 * time.Millisecond
+	n.HeartbeatInterval = 25 * time.Millisecond
+	n.ElectionMinTime = 180 * time.Millisecond
+	n.ElectionMaxTime = 380 * time.Millisecond
 	if len(peers) == 0 {
-		n.Config.ElectionMinTime, n.Config.ElectionMaxTime = time.Millisecond, 2*time.Millisecond
+		n.ElectionMinTime, n.ElectionMaxTime = time.Millisecond, 2*time.Millisecond
 	}
 	m.kv, m.node = kv, n
 	h := NewRouter(kv, n)
@@ -162,11 +162,11 @@ func (c *cluster) leader() *member {
 	eventually(c.t, func() bool {
 		found = nil
 		for _, m := range c.members {
-			if m.handler.Load() != nil && !m.isolated.Load() && m.node.IsLeader() {
-				if found != nil {
-					return false
-				}
-				if !m.node.Status().Writable {
+			if m.handler.Load() == nil || m.isolated.Load() {
+				continue
+			}
+			if st := m.node.Status(); st.Role == raft.Leader {
+				if found != nil || !st.Writable {
 					return false
 				}
 				found = m

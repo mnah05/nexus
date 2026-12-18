@@ -6,7 +6,6 @@ package raft
 import (
 	"context"
 	"errors"
-	"log/slog"
 	"sync"
 	"time"
 )
@@ -44,30 +43,8 @@ func (s Role) String() string {
 	}
 }
 
-// Config holds a node's identity and timing parameters. Election timeouts
-// are spread across a range so followers do not all campaign at the same time.
-type Config struct {
-	ID                string
-	Peers             []string
-	ElectionMaxTime   time.Duration
-	ElectionMinTime   time.Duration
-	HeartbeatInterval time.Duration // must stay well below ElectionMinTime
-	RequestTimeout    time.Duration
-	Log               *slog.Logger
-}
-
-// DefaultConfig returns a Config with local-demo timings.
-func DefaultConfig(id string, peers []string) *Config {
-	return &Config{
-		ID:                id,
-		Peers:             peers,
-		ElectionMaxTime:   500 * time.Millisecond,
-		ElectionMinTime:   300 * time.Millisecond,
-		HeartbeatInterval: 100 * time.Millisecond,
-		RequestTimeout:    100 * time.Millisecond,
-		Log:               slog.Default(),
-	}
-}
+// DefaultRequestTimeout bounds each peer RPC in the local deployment.
+const DefaultRequestTimeout = 100 * time.Millisecond
 
 // VoteArgs is the RequestVote payload a candidate sends to each peer.
 // LastLogIndex and LastLogTerm let a voter reject a candidate whose log is behind.
@@ -140,16 +117,18 @@ type Entry struct {
 // serial orders term, vote, log and commit changes. Always take it before
 // mu. Drop mu during storage I/O so status, heartbeats and apply can progress.
 type Node struct {
-	Config     *Config
+	// Set timings before starting timers or serving peer traffic.
+	ElectionMinTime, ElectionMaxTime  time.Duration
+	HeartbeatInterval, RequestTimeout time.Duration
+
 	membership Membership
-	store      PersistentStore
+	store      ApplyStore
 	transport  NodeTransport
 	storage    *fileStorage
 
 	serial                   sync.Mutex
 	mu                       sync.Mutex
-	running                  bool
-	draining                 bool
+	running, draining        bool
 	role                     Role
 	currentTerm              uint64
 	votedFor, leaderID       string
@@ -161,26 +140,16 @@ type Node struct {
 	nextIndex, matchIndex []uint64
 	contact               []time.Time
 	sending               []bool
-	applyWake             chan struct{}
-	commitWake            chan struct{}
+
+	applyWake, commitWake chan struct{}
 	waiters               map[uint64]chan uint64
 	ctx                   context.Context
 	cancel                context.CancelCauseFunc
 	wg                    sync.WaitGroup
 }
 
-// lastIndex and lastTerm require mu. Index zero is an in-memory sentinel.
+// lastIndex excludes the sentinel stored at index zero. Call with mu held.
 func (n *Node) lastIndex() uint64 { return uint64(len(n.log) - 1) }
-func (n *Node) lastTerm() uint64  { return n.log[n.lastIndex()].Term }
 
-// Status is a point-in-time snapshot of a Raft node's state.
-type Status struct {
-	ID                                                string
-	Role                                              Role
-	Term                                              uint64
-	LeaderID                                          string
-	Peers                                             []string
-	ClusterID                                         string
-	LastIndex, CommitIndex, AppliedIndex, AppliedTerm uint64
-	Writable                                          bool
-}
+// lastTerm returns zero for an empty log. Call with mu held.
+func (n *Node) lastTerm() uint64 { return n.log[n.lastIndex()].Term }

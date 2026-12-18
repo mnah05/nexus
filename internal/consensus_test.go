@@ -182,7 +182,7 @@ func TestFailoverNOOPCommitsPriorTerm(t *testing.T) {
 	}
 	pending := disconnect(t, a, "x")
 	eventually(t, func() bool { return b.node.Status().LastIndex == pending })
-	old := a.node.Term()
+	old := a.node.Status().Term
 	for _, m := range c.members[:2] {
 		if m.kv.LastIdx() != idx || m.node.Status().CommitIndex != idx {
 			t.Fatal("minority committed", m.node.Status())
@@ -224,8 +224,8 @@ func TestPartitionRepair(t *testing.T) {
 	idx = writeCommand(t, leader, "set", "new", "ok")
 	old.isolated.Store(false)
 	c.converge(idx, map[string]string{"first": "ok", "new": "ok"})
-	if old.node.IsLeader() || old.node.Term() != leader.node.Term() {
-		t.Fatal(old.node.Status())
+	if st := old.node.Status(); st.Role == raft.Leader || st.Term != leader.node.Status().Term {
+		t.Fatal(st)
 	}
 }
 
@@ -249,7 +249,7 @@ func TestSnapshotUnderLoad(t *testing.T) {
 		m.node.Run()
 	}
 	a := c.leader()
-	term := a.node.Term()
+	term := a.node.Status().Term
 	var wg sync.WaitGroup
 	start := make(chan struct{})
 	for i := range 6 {
@@ -289,7 +289,7 @@ func TestSnapshotUnderLoad(t *testing.T) {
 		t.Fatal("deadlock")
 	}
 	data, idx := a.kv.List(), a.kv.LastIdx()
-	if len(data) != 72 || a.node.Term() != term {
+	if len(data) != 72 || a.node.Status().Term != term {
 		t.Fatal(len(data), a.node.Status())
 	}
 	c.converge(idx, data)
@@ -312,7 +312,7 @@ func TestMinorityElection(t *testing.T) {
 			first := c.members[0]
 			first.node.Run()
 			// Observe a retry. One full election has elapsed without a majority.
-			eventually(t, func() bool { return first.node.Term() >= 2 })
+			eventually(t, func() bool { return first.node.Status().Term >= 2 })
 			if st := first.node.Status(); st.Role == raft.Leader || st.LastIndex != 0 || st.Writable {
 				t.Fatal(st)
 			}
@@ -330,7 +330,7 @@ func TestSlowMinority(t *testing.T) {
 	a := c.members[0]
 	a.node.Run()
 	c.leader()
-	term := a.node.Term()
+	term := a.node.Status().Term
 	for _, m := range c.members[3:] {
 		m.delay.Store(int64(4 * time.Second))
 	}
@@ -346,7 +346,7 @@ func TestSlowMinority(t *testing.T) {
 		m.delay.Store(0)
 	}
 	c.converge(idx, map[string]string{"a": "9"})
-	if a.node.Term() != term {
+	if a.node.Status().Term != term {
 		t.Fatal("lost leadership with responsive majority")
 	}
 }
@@ -397,13 +397,13 @@ func TestThreeNodeFailover(t *testing.T) {
 		m.node.Run()
 	}
 	first := c.leader()
-	firstTerm := first.node.Term()
+	firstTerm := first.node.Status().Term
 	index := writeCommand(t, first, "set", "1", "2")
 	c.converge(index, map[string]string{"1": "2"})
 
 	first.stop(t)
 	second := c.leader()
-	if second == first || second.node.Term() <= firstTerm {
+	if second == first || second.node.Status().Term <= firstTerm {
 		t.Fatalf("expected a replacement leader in a higher term, got %+v", second.node.Status())
 	}
 	next := writeCommand(t, second, "set", "3", "4")

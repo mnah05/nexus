@@ -37,7 +37,7 @@ func TestHTTPFollowerCatchesUpAndRestarts(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(n.Close)
-		n.Config.HeartbeatInterval = 20 * time.Millisecond
+		n.HeartbeatInterval = 20 * time.Millisecond
 		nodes[i], stores[i] = n, kv
 	}
 	for i, s := range servers {
@@ -54,8 +54,8 @@ func TestHTTPFollowerCatchesUpAndRestarts(t *testing.T) {
 		t.Cleanup(s.Close)
 	}
 	// Only A campaigns so the test controls which node is disconnected.
-	nodes[0].Config.ElectionMinTime = 50 * time.Millisecond
-	nodes[0].Config.ElectionMaxTime = 60 * time.Millisecond
+	nodes[0].ElectionMinTime = 50 * time.Millisecond
+	nodes[0].ElectionMaxTime = 60 * time.Millisecond
 	nodes[0].Run()
 	wait := func(ok func() bool) {
 		t.Helper()
@@ -67,7 +67,7 @@ func TestHTTPFollowerCatchesUpAndRestarts(t *testing.T) {
 			time.Sleep(5 * time.Millisecond)
 		}
 	}
-	wait(nodes[0].IsLeader)
+	wait(func() bool { return nodes[0].Status().Role == raft.Leader })
 	resp, err := http.Post(servers[0].URL+"/set", "application/json", strings.NewReader(`{"key":"color","val":"blue"}`))
 	if err != nil {
 		t.Fatal(err)

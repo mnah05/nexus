@@ -281,8 +281,8 @@ func handleList(kv *KV) http.HandlerFunc {
 
 func handleSnapshot(kv *KV, raftNode *raft.Node) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !raftNode.IsLeader() {
-			writeNotLeader(w, raftNode.LeaderID())
+		if st := raftNode.Status(); st.Role != raft.Leader {
+			writeNotLeader(w, st.LeaderID)
 			return
 		}
 		GlobalMetrics.IncSnapshot()
@@ -300,8 +300,8 @@ func handleSnapshot(kv *KV, raftNode *raft.Node) http.HandlerFunc {
 
 func handleConfigSnapshot(kv *KV, raftNode *raft.Node) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !raftNode.IsLeader() {
-			writeNotLeader(w, raftNode.LeaderID())
+		if st := raftNode.Status(); st.Role != raft.Leader {
+			writeNotLeader(w, st.LeaderID)
 			return
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, MaxBodyBytes)

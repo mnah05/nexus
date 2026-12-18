@@ -7,23 +7,10 @@ import (
 	"time"
 )
 
-// Run starts the node's single timer and asynchronous commit worker once.
-func (n *Node) Run() {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if n.running || !n.Ready() {
-		return
-	}
-	n.running = true
-	n.resetDeadline()
-	n.wg.Go(n.run)
-	n.wg.Go(n.advanceCommit)
-}
-
 // resetDeadline chooses a fresh election timeout under mu.
 func (n *Node) resetDeadline() {
-	timeout := n.Config.ElectionMinTime
-	if spread := n.Config.ElectionMaxTime - timeout; spread > 0 {
+	timeout := n.ElectionMinTime
+	if spread := n.ElectionMaxTime - timeout; spread > 0 {
 		timeout += rand.N(spread)
 	}
 	n.deadline = time.Now().Add(timeout)
@@ -32,7 +19,7 @@ func (n *Node) resetDeadline() {
 // run checks randomized election deadlines and sends periodic heartbeats on one ticker.
 func (n *Node) run() {
 	// Several ticks per heartbeat keep randomized elections spread out.
-	ticker := time.NewTicker(max(time.Millisecond, n.Config.HeartbeatInterval/5))
+	ticker := time.NewTicker(max(time.Millisecond, n.HeartbeatInterval/5))
 	defer ticker.Stop()
 	for {
 		select {
@@ -43,7 +30,7 @@ func (n *Node) run() {
 			due := !now.Before(n.deadline)
 			leader := n.role == Leader
 			if due && leader {
-				n.deadline = now.Add(n.Config.HeartbeatInterval)
+				n.deadline = now.Add(n.HeartbeatInterval)
 				n.replicate()
 			}
 			n.mu.Unlock()
@@ -92,7 +79,7 @@ func (n *Node) startElection(now time.Time) {
 		for i := range n.nextIndex {
 			n.nextIndex[i] = next
 		}
-		n.deadline = time.Now().Add(n.Config.HeartbeatInterval)
+		n.deadline = time.Now().Add(n.HeartbeatInterval)
 		n.replicate()
 	}
 	countVote()
@@ -105,7 +92,7 @@ func (n *Node) startElection(now time.Time) {
 	}
 	for _, peer := range n.membership.Peers {
 		n.wg.Go(func() {
-			ctx, cancel := context.WithTimeout(n.ctx, n.Config.RequestTimeout)
+			ctx, cancel := context.WithTimeout(n.ctx, n.RequestTimeout)
 			defer cancel()
 			reply, err := n.transport.RequestVote(ctx, peer, args)
 			if err != nil || reply.VoterID != peer || reply.ClusterID != args.ClusterID {

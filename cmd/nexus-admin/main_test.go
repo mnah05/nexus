@@ -49,7 +49,7 @@ func TestStandaloneMigration(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		n.Config.ElectionMinTime, n.Config.ElectionMaxTime = time.Millisecond, 2*time.Millisecond
+		n.ElectionMinTime, n.ElectionMaxTime = time.Millisecond, 2*time.Millisecond
 		n.Run()
 		srv := httptest.NewServer(internal.NewRouter(kv, n))
 		until := time.Now().Add(3 * time.Second)
