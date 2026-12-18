@@ -220,7 +220,7 @@ func handleRaftStatus(raftNode *raft.Node) http.HandlerFunc {
 func handleRequestVote(raftNode *raft.Node) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		r.Body = http.MaxBytesReader(w, r.Body, MaxBodyBytes)
-		var args raft.RequestArgs
+		var args raft.VoteArgs
 		if err := json.NewDecoder(r.Body).Decode(&args); err != nil {
 			writeError(w, http.StatusBadRequest, "bad json: "+err.Error())
 			return
@@ -346,7 +346,7 @@ func handleMutation(raftNode *raft.Node, op raft.OpType) http.HandlerFunc {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		e := raft.WALEntry{Op: op, Key: req.Key}
+		e := raft.Entry{Op: op, Key: req.Key}
 		if op == raft.OpSet {
 			GlobalMetrics.IncSet()
 			if req.Val == nil {

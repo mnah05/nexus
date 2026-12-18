@@ -10,7 +10,7 @@ import (
 // ReplicateEntry [LEADER] is the client write entry point. It validates the
 // command, hands it to the leader's proposal loop, and blocks until
 // a quorum commits the entry and applyLoop writes it to PersistentStore.
-func (n *Node) ReplicateEntry(ctx context.Context, e WALEntry) (uint64, error) {
+func (n *Node) ReplicateEntry(ctx context.Context, e Entry) (uint64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -19,11 +19,11 @@ func (n *Node) ReplicateEntry(ctx context.Context, e WALEntry) (uint64, error) {
 		n.mu.Unlock()
 		return 0, ErrNoQuorum
 	}
-	if n.state != Leader {
+	if n.role != Leader {
 		n.mu.Unlock()
 		return 0, ErrNotLeader
 	}
-	term := n.currTerm
+	term := n.currentTerm
 	n.mu.Unlock()
 
 	e.Idx, e.Term = 1, term
@@ -70,7 +70,7 @@ func (n *Node) ReplicateEntry(ctx context.Context, e WALEntry) (uint64, error) {
 }
 
 type proposal struct {
-	entry    WALEntry
+	entry    Entry
 	assigned chan uint64
 }
 
@@ -88,11 +88,11 @@ func (n *Node) proposalLoop() {
 		n.serial.Lock()
 		n.mu.Lock()
 		var index uint64
-		if n.Ready() && n.state == Leader {
+		if n.Ready() && n.role == Leader {
 			if p.assigned == nil {
 				n.advanceCommitLocked()
-			} else if !n.draining && n.currTerm == p.entry.Term {
-				entries := []WALEntry{p.entry}
+			} else if !n.draining && n.currentTerm == p.entry.Term {
+				entries := []Entry{p.entry}
 				if n.appendLeaderLocked(entries) {
 					index = entries[0].Idx
 				}
@@ -109,16 +109,16 @@ func (n *Node) proposalLoop() {
 // appendLeaderLocked [LEADER] assigns sequential log indices to new entries on
 // the leader, persists them to .log, wakes all peer replicators, and checks if
 // commitIndex can already advance (e.g. in a 1-node cluster).
-func (n *Node) appendLeaderLocked(entries []WALEntry) bool {
-	base := uint64(len(n.logEntries))
+func (n *Node) appendLeaderLocked(entries []Entry) bool {
+	base := n.lastIndex()
 	for i := range entries {
 		entries[i].Idx = base + uint64(i) + 1
 	}
 	if n.appendLocked(entries) != nil {
 		return false
 	}
-	for _, p := range n.progress {
-		signal(p.wake)
+	for _, wake := range n.wake {
+		signal(wake)
 	}
 	n.advanceCommitLocked()
 	return true
@@ -128,15 +128,12 @@ func (n *Node) appendLeaderLocked(entries []WALEntry) bool {
 // majority of nodes (leader + peers) and commits it if it belongs to the
 // current term.
 func (n *Node) advanceCommitLocked() {
-	matches := []uint64{uint64(len(n.logEntries))}
-	for _, p := range n.progress {
-		matches = append(matches, p.match)
-	}
+	matches := append([]uint64{n.lastIndex()}, n.matchIndex...)
 	slices.Sort(matches)
 	// Sorting ascending puts the quorum-highest match at len-quorum.
 	index := matches[len(matches)-n.membership.quorum()]
 	// Only commit entries from the current term by counting replicas.
-	if index > n.commitIndex && n.termAt(index) == n.currTerm {
+	if index > n.commitIndex && n.log[index].Term == n.currentTerm {
 		_ = n.commitLocked(index)
 	}
 }
@@ -146,7 +143,8 @@ func (n *Node) advanceCommitLocked() {
 // and updates that peer's match/next progress from the reply.
 // A peer has at most one RPC in flight in this term. A slow minority cannot
 // block requests to other peers. Retries include uncommitted proposals.
-func (n *Node) replicator(peer string, term uint64, p *progress) {
+func (n *Node) replicator(i int, term uint64, wake chan struct{}) {
+	peer := n.membership.Peers[i]
 	ticker := time.NewTicker(n.Config.HeartbeatInterval)
 	defer ticker.Stop()
 	for {
@@ -154,18 +152,18 @@ func (n *Node) replicator(peer string, term uint64, p *progress) {
 		case <-n.ctx.Done():
 			return
 		case <-ticker.C:
-		case <-p.wake:
+		case <-wake:
 		}
 		n.mu.Lock()
-		if !n.Ready() || n.state != Leader || n.currTerm != term {
+		if !n.Ready() || n.role != Leader || n.currentTerm != term {
 			n.mu.Unlock()
 			return
 		}
-		prev := p.next - 1
-		limit := min(prev+32, uint64(len(n.logEntries)))
-		end := prev + uint64(batchSize(n.logEntries[prev:limit]))
-		entries := append([]WALEntry(nil), n.logEntries[prev:end]...)
-		a := AppendArgs{ClusterID: n.membership.ClusterID, LeaderID: n.membership.ID, Term: term, LeaderCommit: n.commitIndex, PrevLogIndex: prev, PrevLogTerm: n.termAt(prev), Entries: entries}
+		prev := n.nextIndex[i] - 1
+		limit := min(prev+32, n.lastIndex())
+		end := prev + uint64(batchSize(n.log[prev+1:limit+1]))
+		entries := append([]Entry(nil), n.log[prev+1:end+1]...)
+		a := AppendArgs{ClusterID: n.membership.ClusterID, LeaderID: n.membership.ID, Term: term, LeaderCommit: n.commitIndex, PrevLogIndex: prev, PrevLogTerm: n.log[prev].Term, Entries: entries}
 		n.mu.Unlock()
 		ctx, cancel := context.WithTimeout(n.ctx, n.Config.RequestTimeout)
 		r, err := n.transport.AppendEntries(ctx, peer, a)
@@ -184,30 +182,30 @@ func (n *Node) replicator(peer string, term uint64, p *progress) {
 			return
 		}
 		n.mu.Lock()
-		if !n.Ready() || n.state != Leader || n.currTerm != term {
+		if !n.Ready() || n.role != Leader || n.currentTerm != term {
 			n.mu.Unlock()
 			return
 		}
 		if r.Term == term {
 			if r.Success {
-				p.contact = time.Now()
+				n.contact[i] = time.Now()
 
 				if len(entries) > 0 {
 					// Peer persisted up through end; advance its watermarks.
-					p.match = end
-					p.next = end + 1
+					n.matchIndex[i] = end
+					n.nextIndex[i] = end + 1
 					if end > n.commitIndex {
 						signal(n.commitWake)
 					}
 				}
 				// Pipeline immediately if more entries remain or the peer needs our newer commitIndex.
-				if end < uint64(len(n.logEntries)) || a.LeaderCommit < n.commitIndex {
-					signal(p.wake)
+				if end < n.lastIndex() || a.LeaderCommit < n.commitIndex {
+					signal(wake)
 				}
-			} else if r.ConflictIndex > 0 && r.ConflictIndex <= prev && r.ConflictIndex > p.match {
-				// Peer's log diverged or is missing entries; jump p.next back and retry.
-				p.next = r.ConflictIndex
-				signal(p.wake)
+			} else if r.ConflictIndex > 0 && r.ConflictIndex <= prev && r.ConflictIndex > n.matchIndex[i] {
+				// Peer's log diverged or is missing entries; jump n.nextIndex[i] back and retry.
+				n.nextIndex[i] = r.ConflictIndex
+				signal(wake)
 			}
 		}
 		n.mu.Unlock()
@@ -234,27 +232,27 @@ func (n *Node) AppendEntries(ctx context.Context, a AppendArgs) (AppendReply, er
 	if err := n.observeTermLocked(a.Term); err != nil {
 		return AppendReply{}, err
 	}
-	r := AppendReply{Term: n.currTerm, ClusterID: n.membership.ClusterID, VoterID: n.membership.ID}
-	// Reject stale leaders (a.Term < n.currTerm); a current Leader exits here.
-	if a.Term == 0 || a.Term < n.currTerm {
+	r := AppendReply{Term: n.currentTerm, ClusterID: n.membership.ClusterID, VoterID: n.membership.ID}
+	// Reject stale leaders (a.Term < n.currentTerm); a current Leader exits here.
+	if a.Term == 0 || a.Term < n.currentTerm {
 		return r, nil
 	}
 	// Step down if we were still a Candidate in this same term.
-	if n.state != Follower {
+	if n.role != Follower {
 		n.notifyLocked()
 	}
 	// From here on, this node acts as a Follower for Leader a.LeaderID.
-	n.state, n.leaderID, n.lastContact = Follower, a.LeaderID, time.Now()
+	n.role, n.leaderID, n.lastContact = Follower, a.LeaderID, time.Now()
 	// Log continuity check: follower must have PrevLogIndex with matching PrevLogTerm.
 	// If not, return ConflictIndex so the leader can skip straight back to the divergence point.
-	last := uint64(len(n.logEntries))
+	last := n.lastIndex()
 	if a.PrevLogIndex > last {
 		r.ConflictIndex = last + 1
 		return r, nil
 	}
-	if conflict := n.termAt(a.PrevLogIndex); conflict != a.PrevLogTerm {
+	if conflict := n.log[a.PrevLogIndex].Term; conflict != a.PrevLogTerm {
 		r.ConflictIndex = a.PrevLogIndex
-		for r.ConflictIndex > 1 && n.termAt(r.ConflictIndex-1) == conflict {
+		for r.ConflictIndex > 1 && n.log[r.ConflictIndex-1].Term == conflict {
 			r.ConflictIndex--
 		}
 		return r, nil
@@ -271,12 +269,12 @@ func (n *Node) AppendEntries(ctx context.Context, a AppendArgs) (AppendReply, er
 		if first < len(a.Entries) {
 			continue
 		}
-		if idx > last || n.termAt(idx) != e.Term {
+		if idx > last || n.log[idx].Term != e.Term {
 			if idx <= n.commitIndex {
 				return r, nil
 			}
 			first = i
-		} else if n.logEntries[idx-1] != e {
+		} else if n.log[idx] != e {
 			return r, nil
 		}
 	}

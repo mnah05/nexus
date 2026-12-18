@@ -136,7 +136,7 @@ func TestOfflineRaftUpgrade(t *testing.T) {
 	if st.Term != 7 || st.LastIndex != 4 || st.CommitIndex != 3 || st.AppliedTerm != 6 || !maps.Equal(kv.List(), map[string]string{"a": "one"}) {
 		t.Fatal(st, kv.List())
 	}
-	if r, err := n.RequestVote(t.Context(), raft.RequestArgs{ClusterID: st.ClusterID, Term: 7, CandidateID: "c:3", LastLogIndex: 4, LastLogTerm: 7}); err != nil || r.VoteGranted {
+	if r, err := n.RequestVote(t.Context(), raft.VoteArgs{ClusterID: st.ClusterID, Term: 7, CandidateID: "c:3", LastLogIndex: 4, LastLogTerm: 7}); err != nil || r.VoteGranted {
 		t.Fatal("lost vote", r, err)
 	}
 	for path, want := range map[string]string{src + ".raft": meta, src + ".raft.log": log} {

@@ -69,9 +69,9 @@ func DefaultConfig(id string, peers []string) *Config {
 	}
 }
 
-// RequestArgs is the RequestVote payload a candidate sends to each peer.
+// VoteArgs is the RequestVote payload a candidate sends to each peer.
 // LastLogIndex and LastLogTerm let a voter reject a candidate whose log is behind.
-type RequestArgs struct {
+type VoteArgs struct {
 	ClusterID    string `json:"cluster_id"`
 	Term         uint64 `json:"term"`
 	CandidateID  string `json:"candidate_id"`
@@ -79,9 +79,9 @@ type RequestArgs struct {
 	LastLogTerm  uint64 `json:"last_log_term"`
 }
 
-// RequestReply is a peer's response to RequestArgs. A higher Term means the
+// VoteReply is a peer's response to VoteArgs. A higher Term means the
 // candidate is stale and must step down.
-type RequestReply struct {
+type VoteReply struct {
 	ClusterID   string `json:"cluster_id"`
 	VoterID     string `json:"voter_id"`
 	Term        uint64 `json:"term"`
@@ -92,13 +92,13 @@ type RequestReply struct {
 // Entries slice is a heartbeat. PrevLogIndex/PrevLogTerm let the follower verify
 // that its log matches the leader's right before the new entries.
 type AppendArgs struct {
-	ClusterID    string     `json:"cluster_id"`
-	Term         uint64     `json:"term"`
-	LeaderID     string     `json:"leader_id"`
-	PrevLogIndex uint64     `json:"prev_log_index"`
-	PrevLogTerm  uint64     `json:"prev_log_term"`
-	Entries      []WALEntry `json:"entries,omitempty"`
-	LeaderCommit uint64     `json:"leader_commit"`
+	ClusterID    string  `json:"cluster_id"`
+	Term         uint64  `json:"term"`
+	LeaderID     string  `json:"leader_id"`
+	PrevLogIndex uint64  `json:"prev_log_index"`
+	PrevLogTerm  uint64  `json:"prev_log_term"`
+	Entries      []Entry `json:"entries,omitempty"`
+	LeaderCommit uint64  `json:"leader_commit"`
 }
 
 // AppendReply is a follower's response to AppendArgs.
@@ -113,7 +113,7 @@ type AppendReply struct {
 // NodeTransport sends Raft RPCs to peers. Implemented over HTTP in production
 // and in-memory in tests.
 type NodeTransport interface {
-	RequestVote(ctx context.Context, addr string, args RequestArgs) (RequestReply, error)
+	RequestVote(ctx context.Context, addr string, args VoteArgs) (VoteReply, error)
 	AppendEntries(ctx context.Context, addr string, args AppendArgs) (AppendReply, error)
 }
 
@@ -126,8 +126,8 @@ const (
 	OpNoop OpType = "NOOP"
 )
 
-// WALEntry is the replicated command stored in the Raft log.
-type WALEntry struct {
+// Entry is the replicated command stored in the Raft log.
+type Entry struct {
 	Idx  uint64
 	Op   OpType
 	Term uint64
@@ -146,33 +146,33 @@ type Node struct {
 	transport  NodeTransport
 	storage    *fileStorage
 
-	serial               sync.Mutex
-	mu                   sync.Mutex
-	running              bool
-	draining             bool
-	state                Role
-	currTerm             uint64
-	votedFor, leaderID   string
-	lastContact          time.Time
-	logEntries           []WALEntry
-	commitIndex, applied uint64
+	serial                   sync.Mutex
+	mu                       sync.Mutex
+	running                  bool
+	draining                 bool
+	role                     Role
+	currentTerm              uint64
+	votedFor, leaderID       string
+	lastContact              time.Time
+	log                      []Entry
+	commitIndex, lastApplied uint64
 
 	// A leader owns one replication worker per peer for its term.
-	progress   map[string]*progress
-	changed    chan struct{}
-	applyWake  chan struct{}
-	commitWake chan struct{}
-	proposals  chan proposal
-	ctx        context.Context
-	cancel     context.CancelFunc
-	wg         sync.WaitGroup
+	nextIndex, matchIndex []uint64
+	contact               []time.Time
+	wake                  []chan struct{}
+	changed               chan struct{}
+	applyWake             chan struct{}
+	commitWake            chan struct{}
+	proposals             chan proposal
+	ctx                   context.Context
+	cancel                context.CancelFunc
+	wg                    sync.WaitGroup
 }
 
-type progress struct {
-	wake        chan struct{}
-	next, match uint64
-	contact     time.Time
-}
+// lastIndex and lastTerm require mu. Index zero is an in-memory sentinel.
+func (n *Node) lastIndex() uint64 { return uint64(len(n.log) - 1) }
+func (n *Node) lastTerm() uint64  { return n.log[n.lastIndex()].Term }
 
 // Status is a point-in-time snapshot of a Raft node's state.
 type Status struct {

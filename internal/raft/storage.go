@@ -82,7 +82,7 @@ func readOrInitHardState(path string, m Membership, applied uint64) (HardState, 
 	return h, false, nil
 }
 
-func openStorage(path string, m Membership, applied uint64) (*fileStorage, HardState, []WALEntry, error) {
+func openStorage(path string, m Membership, applied uint64) (*fileStorage, HardState, []Entry, error) {
 	h, fresh, err := readOrInitHardState(path, m, applied)
 	if err != nil {
 		return nil, h, nil, err
@@ -126,7 +126,7 @@ func (h HardState) validVote() bool {
 	return h.VotedFor == "" || h.CurrentTerm > 0 && slices.Contains(h.Voters, h.VotedFor)
 }
 
-func validEntry(e WALEntry, index, prevTerm, term uint64) bool {
+func validEntry(e Entry, index, prevTerm, term uint64) bool {
 	if e.Idx != index || index == 0 || e.Term == 0 || e.Term < prevTerm || e.Term > term {
 		return false
 	}
@@ -141,9 +141,9 @@ func validEntry(e WALEntry, index, prevTerm, term uint64) bool {
 	return false
 }
 
-func (s *fileStorage) loadLog(h HardState) ([]WALEntry, error) {
+func (s *fileStorage) loadLog(h HardState) ([]Entry, error) {
 	r := bufio.NewReader(s.log)
-	var entries []WALEntry
+	var entries []Entry
 	var prev uint64
 	for {
 		line, err := r.ReadBytes('\n')
@@ -160,7 +160,7 @@ func (s *fileStorage) loadLog(h HardState) ([]WALEntry, error) {
 		if err != nil {
 			return nil, err
 		}
-		var e WALEntry
+		var e Entry
 		if err := decodeRecord(line, &e); err != nil {
 			return nil, fmt.Errorf("raft: entry %d: %w", index, err)
 		}
@@ -208,7 +208,7 @@ func (s *fileStorage) SaveHardState(h HardState) error {
 	return dir.Sync()
 }
 
-func (s *fileStorage) Append(entries []WALEntry) error {
+func (s *fileStorage) Append(entries []Entry) error {
 	for _, e := range entries {
 		line, err := encodeRecord(e)
 		if err != nil {

@@ -14,7 +14,7 @@ func TestPersistentVoteAndTerm(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "raft")
 	const high = 1<<63 + 42
 	n := openTest(t, path, &recordingStore{}, fakeRPC{}, peers...)
-	vote := RequestArgs{Term: high, CandidateID: "a:1", ClusterID: n.membership.ClusterID}
+	vote := VoteArgs{Term: high, CandidateID: "a:1", ClusterID: n.membership.ClusterID}
 	if r, err := n.RequestVote(t.Context(), vote); err != nil || !r.VoteGranted {
 		t.Fatal(r, err)
 	}
@@ -48,9 +48,9 @@ func TestPersistentSuffixAndHeartbeat(t *testing.T) {
 			t.Fatal(r, err)
 		}
 	}
-	first := WALEntry{Idx: 1, Term: 1, Op: OpSet, Key: "k", Val: "first"}
-	second := WALEntry{Idx: 2, Term: 1, Op: OpSet, Key: "k", Val: "pending"}
-	send(AppendArgs{Term: 1, Entries: []WALEntry{first, second}, LeaderCommit: 1}, true)
+	first := Entry{Idx: 1, Term: 1, Op: OpSet, Key: "k", Val: "first"}
+	second := Entry{Idx: 2, Term: 1, Op: OpSet, Key: "k", Val: "pending"}
+	send(AppendArgs{Term: 1, Entries: []Entry{first, second}, LeaderCommit: 1}, true)
 	send(AppendArgs{Term: 1, PrevLogIndex: 1, PrevLogTerm: 1, LeaderCommit: 2}, true)
 	n.Close()
 	n = openTest(t, path, s, fakeRPC{}, peers...)
@@ -58,9 +58,9 @@ func TestPersistentSuffixAndHeartbeat(t *testing.T) {
 		t.Fatal(n.Status())
 	}
 	second.Term, second.Val = 2, "replacement"
-	send(AppendArgs{Term: 2, PrevLogIndex: 1, PrevLogTerm: 1, Entries: []WALEntry{second}, LeaderCommit: 2}, true)
+	send(AppendArgs{Term: 2, PrevLogIndex: 1, PrevLogTerm: 1, Entries: []Entry{second}, LeaderCommit: 2}, true)
 	first.Term = 3
-	send(AppendArgs{Term: 3, Entries: []WALEntry{first}}, false)
+	send(AppendArgs{Term: 3, Entries: []Entry{first}}, false)
 	n.Close()
 	s = &recordingStore{}
 	n = openTest(t, path, s, fakeRPC{}, peers...)
@@ -82,7 +82,7 @@ func TestCommitBeforeApplyRecovery(t *testing.T) {
 				}
 				return nil
 			}
-			s.before = func(e WALEntry) error {
+			s.before = func(e Entry) error {
 				raw, err := os.ReadFile(path)
 				var h HardState
 				if err != nil || decodeRecord(raw, &h) != nil || h.CommitIndex < e.Idx || n.Status().CommitIndex < e.Idx {
@@ -94,7 +94,7 @@ func TestCommitBeforeApplyRecovery(t *testing.T) {
 				return nil
 			}
 			start(t, n)
-			if _, err := n.ReplicateEntry(t.Context(), WALEntry{Op: OpSet, Key: "k", Val: "v"}); err == nil || n.Ready() {
+			if _, err := n.ReplicateEntry(t.Context(), Entry{Op: OpSet, Key: "k", Val: "v"}); err == nil || n.Ready() {
 				t.Fatal("failure acknowledged")
 			}
 			n.Close()
@@ -145,11 +145,11 @@ func TestFailedDiskWriteStopsVotingAndReplication(t *testing.T) {
 	if err := n.storage.Close(); err != nil {
 		t.Fatal(err)
 	}
-	r, err := n.AppendEntries(t.Context(), AppendArgs{Term: 1, LeaderID: "a:1", ClusterID: n.membership.ClusterID, Entries: []WALEntry{{Idx: 1, Term: 1, Op: OpNoop}}})
+	r, err := n.AppendEntries(t.Context(), AppendArgs{Term: 1, LeaderID: "a:1", ClusterID: n.membership.ClusterID, Entries: []Entry{{Idx: 1, Term: 1, Op: OpNoop}}})
 	if err == nil || r.Success || n.Ready() {
 		t.Fatal("acknowledged failed disk write")
 	}
-	if v, err := n.RequestVote(t.Context(), RequestArgs{Term: 2, CandidateID: "a:1", ClusterID: n.membership.ClusterID}); err == nil || v.VoteGranted {
+	if v, err := n.RequestVote(t.Context(), VoteArgs{Term: 2, CandidateID: "a:1", ClusterID: n.membership.ClusterID}); err == nil || v.VoteGranted {
 		t.Fatal("voted after failure")
 	}
 }
@@ -172,7 +172,7 @@ func TestHigherTermHeartbeatPersists(t *testing.T) {
 	n := openTest(t, path, &recordingStore{}, tr, peers...)
 	n.Config.RequestTimeout = 5 * time.Second
 	start(t, n)
-	if _, err := n.ReplicateEntry(t.Context(), WALEntry{Op: OpSet, Key: "k"}); err != nil {
+	if _, err := n.ReplicateEntry(t.Context(), Entry{Op: OpSet, Key: "k"}); err != nil {
 		t.Fatal(err)
 	}
 	close(release)

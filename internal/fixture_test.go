@@ -143,9 +143,9 @@ func (l *links) connect(ctx context.Context, id string) error {
 	return nil
 }
 
-func (l *links) RequestVote(ctx context.Context, id string, a raft.RequestArgs) (raft.RequestReply, error) {
+func (l *links) RequestVote(ctx context.Context, id string, a raft.VoteArgs) (raft.VoteReply, error) {
 	if err := l.connect(ctx, id); err != nil {
-		return raft.RequestReply{}, err
+		return raft.VoteReply{}, err
 	}
 	return l.wire.RequestVote(ctx, id, a)
 }

@@ -18,7 +18,7 @@ type ApplyStore interface {
 // PersistentStore also exposes the recovered history before timers start.
 type PersistentStore interface {
 	ApplyStore
-	ValidateHistory([]WALEntry) error
+	ValidateHistory([]Entry) error
 	LastIdx() uint64
 	LastTerm() uint64
 	List() map[string]string
@@ -61,7 +61,7 @@ func OpenNode(ctx context.Context, id string, peers []string, kv PersistentStore
 	ctx, cancel := context.WithCancel(ctx)
 	n := &Node{
 		Config: DefaultConfig(id, m.Peers), membership: m, store: kv, transport: tr, storage: disk,
-		currTerm: h.CurrentTerm, votedFor: h.VotedFor, commitIndex: h.CommitIndex, applied: applied, logEntries: entries,
+		currentTerm: h.CurrentTerm, votedFor: h.VotedFor, commitIndex: h.CommitIndex, lastApplied: applied, log: append([]Entry{{}}, entries...),
 		ctx: ctx, cancel: cancel, changed: make(chan struct{}), applyWake: make(chan struct{}, 1),
 		commitWake: make(chan struct{}, 1), proposals: make(chan proposal),
 	}
@@ -75,7 +75,7 @@ func OpenNode(ctx context.Context, id string, peers []string, kv PersistentStore
 }
 
 // StateAt reconstructs the map for a validated prefix, including compacted keys.
-func StateAt(entries []WALEntry) map[string]string {
+func StateAt(entries []Entry) map[string]string {
 	data := make(map[string]string)
 	for _, e := range entries {
 		switch e.Op {
@@ -89,9 +89,9 @@ func StateAt(entries []WALEntry) map[string]string {
 }
 
 func (n *Node) failLocked(err error) error {
-	n.state, n.leaderID = Follower, ""
+	n.role, n.leaderID = Follower, ""
 	n.cancel()
-	n.Config.Log.Error("Raft stopped, restart required", "node", n.membership.ID, "term", n.currTerm, "commit", n.commitIndex, "applied", n.applied, "error", err)
+	n.Config.Log.Error("Raft stopped, restart required", "node", n.membership.ID, "term", n.currentTerm, "commit", n.commitIndex, "applied", n.lastApplied, "error", err)
 	return err
 }
 
@@ -100,16 +100,16 @@ func (n *Node) Status() Status {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	recent := 1
-	for _, p := range n.progress {
-		if time.Since(p.contact) < n.Config.ElectionMaxTime {
+	for _, contact := range n.contact {
+		if time.Since(contact) < n.Config.ElectionMaxTime {
 			recent++
 		}
 	}
-	writable := n.Ready() && !n.draining && n.state == Leader && n.termAt(n.applied) == n.currTerm && recent >= n.membership.quorum()
+	writable := n.Ready() && !n.draining && n.role == Leader && n.log[n.lastApplied].Term == n.currentTerm && recent >= n.membership.quorum()
 	return Status{
 		ID: n.membership.ID, Peers: slices.Clone(n.membership.Peers), ClusterID: n.membership.ClusterID,
-		Role: n.state, LeaderID: n.leaderID, Term: n.currTerm, LastIndex: uint64(len(n.logEntries)), CommitIndex: n.commitIndex,
-		AppliedIndex: n.applied, AppliedTerm: n.termAt(n.applied), Writable: writable,
+		Role: n.role, LeaderID: n.leaderID, Term: n.currentTerm, LastIndex: n.lastIndex(), CommitIndex: n.commitIndex,
+		AppliedIndex: n.lastApplied, AppliedTerm: n.log[n.lastApplied].Term, Writable: writable,
 	}
 }
 
@@ -125,17 +125,10 @@ func (n *Node) Term() uint64 { return n.Status().Term }
 // Ready reports whether the node has not been stopped or failed.
 func (n *Node) Ready() bool { return n.ctx.Err() == nil }
 
-func (n *Node) termAt(index uint64) uint64 {
-	if index == 0 {
-		return 0
-	}
-	return n.logEntries[index-1].Term
-}
-
 // All durable transitions below require serial and mu. Publish the new
 // commit point only after the file and containing directory have synced.
 func (n *Node) saveLocked(commit uint64) error {
-	h := HardState{Version: FormatVersion, NodeID: n.membership.ID, Voters: n.membership.Voters, CurrentTerm: n.currTerm, VotedFor: n.votedFor, CommitIndex: commit}
+	h := HardState{Version: FormatVersion, NodeID: n.membership.ID, Voters: n.membership.Voters, CurrentTerm: n.currentTerm, VotedFor: n.votedFor, CommitIndex: commit}
 	n.mu.Unlock()
 	err := n.storage.SaveHardState(h)
 	n.mu.Lock()
@@ -151,22 +144,22 @@ func (n *Node) observeTermLocked(term uint64) error {
 	if !n.Ready() {
 		return n.ctx.Err()
 	}
-	if term <= n.currTerm {
+	if term <= n.currentTerm {
 		return nil
 	}
-	n.currTerm, n.votedFor, n.leaderID, n.state = term, "", "", Follower
+	n.currentTerm, n.votedFor, n.leaderID, n.role = term, "", "", Follower
 	n.notifyLocked()
 	return n.saveLocked(n.commitIndex)
 }
 
 // appendLocked [LEADER or FOLLOWER] truncates any conflicting suffix from
 // first onward and appends+fsyncs entries to .log, then updates logEntries.
-func (n *Node) appendLocked(entries []WALEntry) error {
+func (n *Node) appendLocked(entries []Entry) error {
 	first := entries[0].Idx
 	if first <= n.commitIndex {
 		return errors.New("raft: cannot overwrite committed entries")
 	}
-	replace := first <= uint64(len(n.logEntries))
+	replace := first <= n.lastIndex()
 	n.mu.Unlock()
 	var err error
 	if replace {
@@ -183,9 +176,9 @@ func (n *Node) appendLocked(entries []WALEntry) error {
 		return n.ctx.Err()
 	}
 	if replace {
-		clear(n.logEntries[first-1:])
+		clear(n.log[first:])
 	}
-	n.logEntries = append(n.logEntries[:first-1], entries...)
+	n.log = append(n.log[:first], entries...)
 	return nil
 }
 
@@ -201,9 +194,9 @@ func (n *Node) commitLocked(index uint64) error {
 	}
 	n.commitIndex = index
 	signal(n.applyWake)
-	if n.state == Leader {
-		for _, p := range n.progress {
-			signal(p.wake)
+	if n.role == Leader {
+		for _, wake := range n.wake {
+			signal(wake)
 		}
 	}
 	return nil
@@ -231,8 +224,8 @@ func (n *Node) applyLoop() {
 		case <-n.applyWake:
 		}
 		n.mu.Lock()
-		for n.Ready() && n.applied < n.commitIndex {
-			e := n.logEntries[n.applied]
+		for n.Ready() && n.lastApplied < n.commitIndex {
+			e := n.log[n.lastApplied+1]
 			n.mu.Unlock()
 			err := n.store.ApplyRaft(string(e.Op), e.Idx, e.Term, e.Key, e.Val)
 			n.mu.Lock()
@@ -240,7 +233,7 @@ func (n *Node) applyLoop() {
 				n.failLocked(err)
 				break
 			}
-			n.applied = e.Idx
+			n.lastApplied = e.Idx
 			n.notifyLocked()
 		}
 		n.mu.Unlock()
@@ -253,11 +246,11 @@ func (n *Node) applyLoop() {
 func (n *Node) waitApplied(ctx context.Context, index, term uint64) error {
 	for {
 		n.mu.Lock()
-		if term != 0 && (n.state != Leader || n.currTerm != term) {
+		if term != 0 && (n.role != Leader || n.currentTerm != term) {
 			n.mu.Unlock()
 			return ErrNotLeader
 		}
-		done, changed := n.applied >= index, n.changed
+		done, changed := n.lastApplied >= index, n.changed
 		n.mu.Unlock()
 		if done {
 			return n.ctx.Err()
@@ -283,7 +276,7 @@ func (n *Node) Drain() {
 func (n *Node) Close() {
 	n.mu.Lock()
 	n.cancel()
-	n.state, n.leaderID = Follower, ""
+	n.role, n.leaderID = Follower, ""
 	n.mu.Unlock()
 	n.wg.Wait()
 	// Also wait for an inbound RPC that is already persisting state.

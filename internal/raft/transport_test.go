@@ -23,7 +23,7 @@ func TestHTTPAppendRequiresEveryBatch(t *testing.T) {
 	defer s.Close()
 	args := AppendArgs{Term: 2, LeaderID: "a"}
 	for i := 1; i <= 129; i++ {
-		args.Entries = append(args.Entries, WALEntry{Idx: uint64(i), Term: 1, Op: OpDel, Key: "x"})
+		args.Entries = append(args.Entries, Entry{Idx: uint64(i), Term: 1, Op: OpDel, Key: "x"})
 	}
 	reply, err := NewHTTPTransport(time.Second).AppendEntries(t.Context(), s.URL, args)
 	if err != nil || reply.Success || len(requests) != 2 {

@@ -295,7 +295,7 @@ func (kv *KV) startSnapshooterLocked() {
 
 // ValidateHistory runs before serving. Later commands can mask an earlier
 // corrupt value, so compare each retained record as well as the snapshot.
-func (kv *KV) ValidateHistory(prefix []raft.WALEntry) error {
+func (kv *KV) ValidateHistory(prefix []raft.Entry) error {
 	snap, err := LoadSnapshot[string](kv.snapPath)
 	if err != nil {
 		return err
@@ -316,6 +316,6 @@ func (kv *KV) ValidateHistory(prefix []raft.WALEntry) error {
 	return nil
 }
 
-func (e WALEntry) matches(r raft.WALEntry) bool {
+func (e WALEntry) matches(r raft.Entry) bool {
 	return e.Idx == r.Idx && e.Term == r.Term && string(e.Op) == string(r.Op) && e.Key == r.Key && e.Val == r.Val
 }

@@ -257,7 +257,7 @@ func TestSnapshotUnderLoad(t *testing.T) {
 			<-start
 			for j := range 12 {
 				key := fmt.Sprintf("k-%d-%d", i, j)
-				if _, err := a.node.ReplicateEntry(t.Context(), raft.WALEntry{Op: raft.OpSet, Key: key, Val: "ok"}); err != nil {
+				if _, err := a.node.ReplicateEntry(t.Context(), raft.Entry{Op: raft.OpSet, Key: key, Val: "ok"}); err != nil {
 					t.Error(err)
 					return
 				}

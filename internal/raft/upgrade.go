@@ -8,7 +8,7 @@ import (
 
 // ReadLegacy reads a stopped node's checksummed, unversioned JSON files.
 // Positive signed integers have exactly the same decimal encoding as uint64.
-func ReadLegacy(path string, m Membership) (HardState, []WALEntry, error) {
+func ReadLegacy(path string, m Membership) (HardState, []Entry, error) {
 	var h HardState
 	f, err := os.Open(path + ".log")
 	if err != nil {
@@ -39,7 +39,7 @@ func ReadLegacy(path string, m Membership) (HardState, []WALEntry, error) {
 
 // WriteUpgrade is only used in a newly created offline destination directory.
 // Publish metadata last, after the retained log (including any pending suffix).
-func WriteUpgrade(path string, h HardState, entries []WALEntry) error {
+func WriteUpgrade(path string, h HardState, entries []Entry) error {
 	f, err := os.OpenFile(path+".log", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return err

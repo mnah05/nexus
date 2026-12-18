@@ -50,30 +50,34 @@ func (n *Node) startElection(timeout time.Duration) {
 	defer n.serial.Unlock()
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if !n.Ready() || n.state == Leader || time.Since(n.lastContact) < timeout {
+	if !n.Ready() || n.role == Leader || time.Since(n.lastContact) < timeout {
 		return
 	}
-	if n.currTerm == ^uint64(0) {
+	if n.currentTerm == ^uint64(0) {
 		n.failLocked(errors.New("raft: term exhausted"))
 		return
 	}
-	n.currTerm++
-	n.state, n.leaderID, n.votedFor = Candidate, "", n.membership.ID
+	n.currentTerm++
+	n.role, n.leaderID, n.votedFor = Candidate, "", n.membership.ID
 	n.lastContact = time.Now()
 	if n.saveLocked(n.commitIndex) != nil {
 		return
 	}
 
 	becomeLeader := func() {
-		n.state, n.leaderID = Leader, n.membership.ID
-		n.progress = make(map[string]*progress)
-		term := n.currTerm
-		for _, peer := range n.membership.Peers {
-			p := &progress{wake: make(chan struct{}, 1), next: uint64(len(n.logEntries)) + 1}
-			n.progress[peer] = p
-			n.wg.Go(func() { n.replicator(peer, term, p) })
+		n.role, n.leaderID = Leader, n.membership.ID
+		size := len(n.membership.Peers)
+		n.nextIndex, n.matchIndex = make([]uint64, size), make([]uint64, size)
+		n.contact = make([]time.Time, size)
+		n.wake = make([]chan struct{}, size)
+		term := n.currentTerm
+		for i := range n.membership.Peers {
+			wake := make(chan struct{}, 1)
+			n.wake[i] = wake
+			n.nextIndex[i] = n.lastIndex() + 1
+			n.wg.Go(func() { n.replicator(i, term, wake) })
 		}
-		n.appendLeaderLocked([]WALEntry{{Op: OpNoop, Term: term}})
+		n.appendLeaderLocked([]Entry{{Op: OpNoop, Term: term}})
 	}
 
 	votes := map[string]bool{n.membership.ID: true}
@@ -81,8 +85,8 @@ func (n *Node) startElection(timeout time.Duration) {
 		becomeLeader()
 		return
 	}
-	last := uint64(len(n.logEntries))
-	args := RequestArgs{ClusterID: n.membership.ClusterID, Term: n.currTerm, CandidateID: n.membership.ID, LastLogIndex: last, LastLogTerm: n.termAt(last)}
+	last := n.lastIndex()
+	args := VoteArgs{ClusterID: n.membership.ClusterID, Term: n.currentTerm, CandidateID: n.membership.ID, LastLogIndex: last, LastLogTerm: n.lastTerm()}
 	for _, peer := range n.membership.Peers {
 		n.wg.Go(func() {
 			ctx, cancel := context.WithTimeout(n.ctx, n.Config.RequestTimeout)
@@ -95,7 +99,7 @@ func (n *Node) startElection(timeout time.Duration) {
 			defer n.serial.Unlock()
 			n.mu.Lock()
 			defer n.mu.Unlock()
-			if n.observeTermLocked(reply.Term) != nil || !reply.VoteGranted || reply.Term != args.Term || n.currTerm != args.Term || n.state != Candidate {
+			if n.observeTermLocked(reply.Term) != nil || !reply.VoteGranted || reply.Term != args.Term || n.currentTerm != args.Term || n.role != Candidate {
 				return
 			}
 			votes[peer] = true
@@ -110,28 +114,28 @@ func (n *Node) startElection(timeout time.Duration) {
 // a candidate. It steps down on a higher term, verifies the candidate has not
 // been outvoted this term and has a log at least as up-to-date as ours,
 // persists the vote to HardState, and resets the election timer.
-func (n *Node) RequestVote(ctx context.Context, a RequestArgs) (RequestReply, error) {
+func (n *Node) RequestVote(ctx context.Context, a VoteArgs) (VoteReply, error) {
 	if !n.membership.accepts(a.CandidateID, a.ClusterID) {
-		return RequestReply{}, errMembership
+		return VoteReply{}, errMembership
 	}
 	n.serial.Lock()
 	defer n.serial.Unlock()
 	if err := ctx.Err(); err != nil {
-		return RequestReply{}, err
+		return VoteReply{}, err
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if err := n.observeTermLocked(a.Term); err != nil {
-		return RequestReply{}, err
+		return VoteReply{}, err
 	}
-	r := RequestReply{Term: n.currTerm, ClusterID: n.membership.ClusterID, VoterID: n.membership.ID}
+	r := VoteReply{Term: n.currentTerm, ClusterID: n.membership.ClusterID, VoterID: n.membership.ID}
 	// Reject stale terms or if we already voted for a different candidate this term.
-	if a.Term == 0 || a.Term < n.currTerm || (n.votedFor != "" && n.votedFor != a.CandidateID) {
+	if a.Term == 0 || a.Term < n.currentTerm || (n.votedFor != "" && n.votedFor != a.CandidateID) {
 		return r, nil
 	}
 	// Reject if the candidate's log is less up-to-date than ours.
-	last := uint64(len(n.logEntries))
-	if a.LastLogTerm < n.termAt(last) || (a.LastLogTerm == n.termAt(last) && a.LastLogIndex < last) {
+	last := n.lastIndex()
+	if a.LastLogTerm < n.lastTerm() || (a.LastLogTerm == n.lastTerm() && a.LastLogIndex < last) {
 		return r, nil
 	}
 	// Persist the vote to HardState before granting it so a restart cannot double-vote.

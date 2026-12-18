@@ -33,10 +33,10 @@ func TestRaftRecoveryAcrossKVSnapshot(t *testing.T) {
 			t.Fatal("delete lost after restart")
 		}
 		if round < 3 {
-			args := raft.AppendArgs{Term: 1, LeaderID: "peer:2", ClusterID: n.Status().ClusterID, LeaderCommit: 1, Entries: []raft.WALEntry{{Idx: 1, Term: 1, Op: raft.OpSet, Key: "key", Val: "blue"}}}
+			args := raft.AppendArgs{Term: 1, LeaderID: "peer:2", ClusterID: n.Status().ClusterID, LeaderCommit: 1, Entries: []raft.Entry{{Idx: 1, Term: 1, Op: raft.OpSet, Key: "key", Val: "blue"}}}
 			if round == 2 {
 				args.PrevLogIndex, args.PrevLogTerm, args.LeaderCommit = 1, 1, 2
-				args.Entries = []raft.WALEntry{{Idx: 2, Term: 1, Op: raft.OpDel, Key: "key"}}
+				args.Entries = []raft.Entry{{Idx: 2, Term: 1, Op: raft.OpDel, Key: "key"}}
 			}
 			if r, err := n.AppendEntries(t.Context(), args); err != nil || !r.Success {
 				t.Fatal(r, err)
@@ -87,7 +87,7 @@ func TestRaftRecoveryPreservesCRLF(t *testing.T) {
 			t.Fatal(err)
 		}
 		if round == 0 {
-			r, err := n.AppendEntries(t.Context(), raft.AppendArgs{Term: 1, LeaderID: "peer:2", ClusterID: n.Status().ClusterID, LeaderCommit: 1, Entries: []raft.WALEntry{{Idx: 1, Term: 1, Op: raft.OpSet, Key: "key", Val: value}}})
+			r, err := n.AppendEntries(t.Context(), raft.AppendArgs{Term: 1, LeaderID: "peer:2", ClusterID: n.Status().ClusterID, LeaderCommit: 1, Entries: []raft.Entry{{Idx: 1, Term: 1, Op: raft.OpSet, Key: "key", Val: value}}})
 			if err != nil || !r.Success {
 				t.Fatal(r, err)
 			}
@@ -128,7 +128,7 @@ func TestRaftRefusesMismatchedTimelineTerm(t *testing.T) {
 			LeaderID:     "peer:2",
 			ClusterID:    n.Status().ClusterID,
 			LeaderCommit: 1,
-			Entries:      []raft.WALEntry{{Idx: 1, Term: tc.term, Op: raft.OpSet, Key: "k", Val: tc.val}},
+			Entries:      []raft.Entry{{Idx: 1, Term: tc.term, Op: raft.OpSet, Key: "k", Val: tc.val}},
 		})
 		if err != nil || !r.Success {
 			t.Fatal(r, err)
@@ -203,7 +203,7 @@ func TestKVAndWALInterruptionRecovery(t *testing.T) {
 			} else {
 				kv.beforeMutation = func() error { return failure }
 			}
-			if _, err := n.ReplicateEntry(t.Context(), raft.WALEntry{Op: raft.OpSet, Key: "x", Val: "v"}); err == nil {
+			if _, err := n.ReplicateEntry(t.Context(), raft.Entry{Op: raft.OpSet, Key: "x", Val: "v"}); err == nil {
 				t.Fatal("expected replication error on apply failure")
 			}
 			n.Close()

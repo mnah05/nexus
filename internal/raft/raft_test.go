@@ -16,12 +16,12 @@ import (
 type recordingStore struct {
 	mu      sync.Mutex
 	data    map[string]string
-	entries []WALEntry
-	before  func(WALEntry) error
+	entries []Entry
+	before  func(Entry) error
 }
 
 func (s *recordingStore) ApplyRaft(op string, idx, term uint64, key, val string) error {
-	e := WALEntry{Idx: idx, Term: term, Op: OpType(op), Key: key, Val: val}
+	e := Entry{Idx: idx, Term: term, Op: OpType(op), Key: key, Val: val}
 	if s.before != nil {
 		if err := s.before(e); err != nil {
 			return err
@@ -56,15 +56,15 @@ func (s *recordingStore) List() map[string]string {
 }
 
 type fakeRPC struct {
-	vote   func(context.Context, string, RequestArgs) (RequestReply, error)
+	vote   func(context.Context, string, VoteArgs) (VoteReply, error)
 	append func(context.Context, string, AppendArgs) (AppendReply, error)
 }
 
-func (f fakeRPC) RequestVote(ctx context.Context, id string, a RequestArgs) (RequestReply, error) {
+func (f fakeRPC) RequestVote(ctx context.Context, id string, a VoteArgs) (VoteReply, error) {
 	if f.vote != nil {
 		return f.vote(ctx, id, a)
 	}
-	return RequestReply{VoterID: id, ClusterID: a.ClusterID, Term: a.Term, VoteGranted: true}, nil
+	return VoteReply{VoterID: id, ClusterID: a.ClusterID, Term: a.Term, VoteGranted: true}, nil
 }
 func (f fakeRPC) AppendEntries(ctx context.Context, id string, a AppendArgs) (AppendReply, error) {
 	if f.append != nil {
@@ -127,7 +127,7 @@ func TestMembership(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "raft")
 	n := openTest(t, path, &recordingStore{}, fakeRPC{}, peers...)
 	for _, test := range []struct{ id, cluster string }{{"x:8", n.membership.ClusterID}, {"a:1", "different"}, {"n:3", n.membership.ClusterID}} {
-		if _, err := n.RequestVote(t.Context(), RequestArgs{Term: 99, CandidateID: test.id, ClusterID: test.cluster}); err == nil {
+		if _, err := n.RequestVote(t.Context(), VoteArgs{Term: 99, CandidateID: test.id, ClusterID: test.cluster}); err == nil {
 			t.Fatal("invalid vote accepted")
 		}
 		if _, err := n.AppendEntries(t.Context(), AppendArgs{Term: 99, LeaderID: test.id, ClusterID: test.cluster}); err == nil || n.Term() != 0 {
@@ -148,17 +148,17 @@ func TestSingleNodeElection(t *testing.T) {
 	s := &recordingStore{}
 	n := openTest(t, filepath.Join(t.TempDir(), "raft"), s, nil)
 	start(t, n)
-	for i, e := range []WALEntry{{Op: OpSet, Key: "k", Val: "v"}, {Op: OpDel, Key: "k"}} {
+	for i, e := range []Entry{{Op: OpSet, Key: "k", Val: "v"}, {Op: OpDel, Key: "k"}} {
 		idx, err := n.ReplicateEntry(t.Context(), e)
 		if err != nil || idx != uint64(i+2) {
 			t.Fatal(idx, err)
 		}
 	}
 	n.Close()
-	if !slices.Equal(s.entries, []WALEntry{{Idx: 1, Term: 1, Op: OpNoop}, {Idx: 2, Term: 1, Op: OpSet, Key: "k", Val: "v"}, {Idx: 3, Term: 1, Op: OpDel, Key: "k"}}) {
+	if !slices.Equal(s.entries, []Entry{{Idx: 1, Term: 1, Op: OpNoop}, {Idx: 2, Term: 1, Op: OpSet, Key: "k", Val: "v"}, {Idx: 3, Term: 1, Op: OpDel, Key: "k"}}) {
 		t.Fatal(s.entries)
 	}
-	if _, err := n.ReplicateEntry(t.Context(), WALEntry{Op: OpDel, Key: "k"}); err == nil {
+	if _, err := n.ReplicateEntry(t.Context(), Entry{Op: OpDel, Key: "k"}); err == nil {
 		t.Fatal("closed node accepted proposals")
 	}
 }
@@ -174,9 +174,9 @@ func TestCloseDrainsRaftRPCs(t *testing.T) {
 				return ctx.Err()
 			}
 			tr := fakeRPC{
-				vote: func(ctx context.Context, id string, a RequestArgs) (RequestReply, error) {
+				vote: func(ctx context.Context, id string, a VoteArgs) (VoteReply, error) {
 					if kind == "vote" {
-						return RequestReply{}, block(ctx)
+						return VoteReply{}, block(ctx)
 					}
 					return fakeRPC{}.RequestVote(ctx, id, a)
 				},
@@ -193,7 +193,7 @@ func TestCloseDrainsRaftRPCs(t *testing.T) {
 			n.startElection(0)
 			if kind == "proposal" {
 				await(t, func() bool { return n.Status().Writable })
-				go n.ReplicateEntry(t.Context(), WALEntry{Op: OpSet, Key: "x"})
+				go n.ReplicateEntry(t.Context(), Entry{Op: OpSet, Key: "x"})
 			}
 			await(t, func() bool { return inflight.Load() == 2 })
 			done := make(chan struct{})
@@ -212,7 +212,7 @@ func TestCloseDrainsRaftRPCs(t *testing.T) {
 
 func TestDuplicateAndStaleReplies(t *testing.T) {
 	var replies atomic.Int32
-	tr := fakeRPC{vote: func(ctx context.Context, id string, a RequestArgs) (RequestReply, error) {
+	tr := fakeRPC{vote: func(ctx context.Context, id string, a VoteArgs) (VoteReply, error) {
 		r, _ := fakeRPC{}.RequestVote(ctx, id, a)
 		switch id {
 		case "b:2":
@@ -254,7 +254,7 @@ func TestPendingProposalSurvivesLostQuorum(t *testing.T) {
 	ids := []string{"a:1", "b:2", "c:3", "d:4"}
 	n := openTest(t, path, s, tr, ids...)
 	start(t, n)
-	if _, err := n.ReplicateEntry(t.Context(), WALEntry{Op: OpSet, Key: "pending"}); !errors.Is(err, ErrNoQuorum) {
+	if _, err := n.ReplicateEntry(t.Context(), Entry{Op: OpSet, Key: "pending"}); !errors.Is(err, ErrNoQuorum) {
 		t.Fatal(err)
 	}
 	n.Close()
@@ -265,7 +265,7 @@ func TestPendingProposalSurvivesLostQuorum(t *testing.T) {
 	}
 }
 
-func (s *recordingStore) ValidateHistory(prefix []WALEntry) error {
+func (s *recordingStore) ValidateHistory(prefix []Entry) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !slices.Equal(prefix, s.entries) {

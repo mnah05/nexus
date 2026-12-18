@@ -35,17 +35,17 @@ func NewHTTPTransport(timeout time.Duration) NodeTransport {
 }
 
 // RequestVote asks a peer for its vote.
-func (t *httpTransport) RequestVote(ctx context.Context, addr string, args RequestArgs) (RequestReply, error) {
-	var reply RequestReply
+func (t *httpTransport) RequestVote(ctx context.Context, addr string, args VoteArgs) (VoteReply, error) {
+	var reply VoteReply
 	if err := t.post(ctx, addr, requestVotePath, args, &reply); err != nil {
-		return RequestReply{}, err
+		return VoteReply{}, err
 	}
 	return reply, nil
 }
 
 // Keep each replication attempt within one HTTP batch so successful
 // prefixes advance peer progress before the next RPC deadline starts.
-func batchSize(entries []WALEntry) int {
+func batchSize(entries []Entry) int {
 	count, size := 0, 0
 	for _, e := range entries {
 		size += len(e.Key) + len(e.Val)
