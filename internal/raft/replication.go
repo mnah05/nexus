@@ -145,8 +145,10 @@ func (n *Node) AppendEntries(args AppendArgs) (AppendReply, error) {
 	}
 
 	// Case 5: Commit advancement (runs on both heartbeats and replication RPCs).
-	// Once a majority has replicated an entry, the leader raises args.LeaderCommit.
-	// Cap at lastMatched because entries past this RPC's verified prefix may be stale.
+	// LeaderCommit is the highest log index that a majority of nodes have saved,
+	// so it is now safe for every node to apply up to that index.
+	// We cap at lastMatched (the last index we actually verified in this RPC)
+	// so a lagging follower never commits entries it hasn't received yet.
 	lastMatched := args.PrevLogIndex + uint64(len(args.Entries))
 
 	if args.LeaderCommit > n.commitIndex {
@@ -304,9 +306,12 @@ func (n *Node) advanceCommitIndex() {
 			continue
 		}
 
+		// Majority reached: mark everything up to index as committed.
+		// On the next heartbeat or replication RPC, the leader sends this
+		// commitIndex as LeaderCommit so followers apply it too.
 		n.commitIndex = index
 
-		// Persist commitment before applying commands.
+		// Save commitIndex to disk before applying to the KV store.
 		if err := n.persist(); err != nil {
 			n.failLocked(err)
 			return
