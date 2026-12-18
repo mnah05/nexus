@@ -17,9 +17,11 @@ Nexus is a distributed, persistent key-value store backed by Raft consensus, a w
 - **Write (`POST /set`, `POST /del`)**:
   1. `internal/http.go` (`handleMutation`) decodes and validates `key`/`val`.
   2. `raft.Node.Submit` (`internal/raft/replication.go`) checks leadership, assigns the next log index and current term, appends the entry to `n.log`, and persists `HardState` to `<walPath>.raft`.
-  3. `sendHeartbeats` / `replicateToPeer` sends `AppendEntries` over HTTP (`HTTPTransport`) to `/raft/append-entries` on each peer. Empty `Entries` slices act as heartbeats.
-  4. `advanceCommitIndex` finds the highest index in the current term replicated to a majority, updates `commitIndex`, persists `HardState`, and calls `applyCommitted`.
-  5. `applyCommitted` calls `KV.ApplyRaft` in index order, which appends and fsyncs the entry to the KV WAL before updating the in-memory `Store`.
+  3. `sendHeartbeats` / `replicateToPeer` sends `AppendEntries` over HTTP (`HTTPTransport`) to `/raft/append-entries` on each peer (empty `Entries` slices act as heartbeats).
+  4. On a follower, `AppendEntries` works in two steps:
+     - **Replication RPC:** verifies `PrevLogIndex`/`PrevLogTerm`, truncates any conflicting uncommitted suffix, appends the new entries to `n.log`, and persists `HardState` before replying `Success: true`.
+     - **Next heartbeat or write RPC:** once a majority has acked, the leader raises `LeaderCommit`; the follower advances `commitIndex = min(LeaderCommit, lastMatched)`, persists `HardState`, and calls `applyCommitted` → `KV.ApplyRaft`.
+  5. On the leader, `advanceCommitIndex` finds the highest index in the current term replicated to a majority, updates `commitIndex`, persists `HardState`, and calls `applyCommitted` (`KV.ApplyRaft`, which fsyncs the KV WAL before updating the in-memory `Store`).
   6. `Submit` observes `entry.Idx <= n.lastApplied` and returns `idx` to the HTTP handler, which responds with `200 OK`.
 - **Read (`GET /get`, `GET /list`)**:
   - Served directly from the local node's in-memory `Store` (works on both leader and followers; follower reads may lag briefly behind the leader).
