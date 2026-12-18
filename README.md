@@ -1,8 +1,8 @@
 # Nexus KV
 
-A persistent, distributed key-value store built with Go and Raft consensus. It provides leader election, replicated writes, read replicas, atomic snapshots, WAL durability, and an embedded web dashboard.
+A persistent, distributed key-value store built with Go and Raft consensus. It provides leader election, replicated writes, local reads, atomic snapshots, WAL durability, and an embedded web dashboard.
 
-Returning to the codebase? Start with the [reading order and design decisions](docs/architecture.md). It pairs each code path with a test.
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the package layout and request flow.
 
 ## Demo
 
@@ -21,39 +21,44 @@ curl -s -X POST localhost:8080/set -H 'Content-Type: application/json' -d '{"key
 curl -s 'localhost:8080/get?key=color'
 ```
 
-The write returns `ok`, the log index `idx`, and the key and value. The read returns `{"key":"color","val":"blue"}`. [Follow this request through the code](docs/how-it-works.md).
+The write returns `ok`, the log index `idx`, and the key and value. The read returns `{"key":"color","val":"blue"}`.
 
 ### Run a one-voter node
 
-`make run` starts a one-voter Raft node on `:8080` using `wal.log` and `wal.log.raft`. It listens on `127.0.0.1`, elects itself, commits an initial `NOOP`, and routes all writes through Raft.
+`make run` starts a one-voter Raft node on `:8080` using `wal.log`, `wal.log.raft`, and `wal.log.snap`. It listens on `127.0.0.1`, elects itself, commits an initial `NOOP`, and routes all writes through Raft.
 
 ### Run a three-node demo cluster
 
 ```sh
-make cluster-start   # Starts demo nodes on free ports 8001-8003 (NEXUS_DEMO=1)
+make cluster-start   # Starts demo nodes on ports 8001-8003 (NEXUS_DEMO=1)
 make open-ui         # Open the cluster dashboard
 make cluster-stop    # Stop the cluster
 make test            # Run tests with the race detector
-make smoke           # Test real processes on isolated loopback ports with Python 3
 ```
 
-Every deployment—including a one-voter node—requires [Raft history](docs/raft.md#restart-and-recovery) alongside the KV files, with a fixed positive odd voter count (`1, 3, 5, 7, ...`). `NEXUS_DEMO=1` enables the dashboard's local `/admin/*` demo controls only for the `/tmp/nexus_cluster` 3-node layout; normal deployments omit `NEXUS_DEMO`.
+`NEXUS_DEMO=1` enables the dashboard's local `/admin/*` demo controls only for the `/tmp/nexus_cluster` 3-node layout; normal deployments omit `NEXUS_DEMO`.
 
-### Five-voter and larger odd clusters
+### Running a multi-node cluster manually
 
-For a 5-voter cluster (or any odd size `2f + 1`), give each node its own data path, `PORT`, `NODE_ID`, and a comma-separated `PEERS` list containing the other `2f` voters. You can generate and validate a deployment manifest before launch:
+Build the binary and start each node with its own data directory, advertised address, and peer list:
 
 ```sh
-# Example: generate 5-voter peer lists for node1:8001 .. node5:8005
-python3 -c '
-import json
-nodes = [f"node{i}:{8000+i}" for i in range(1, 6)]
-print(json.dumps([{"id": n, "peers": ",".join(p for p in nodes if p != n)} for n in nodes], indent=2))
-' > cluster.json
+go build -o nexus-server .
+mkdir -p data/node1 data/node2 data/node3
+
+PORT=8001 ./nexus-server data/node1/wal.log localhost:8001 localhost:8002,localhost:8003
+PORT=8002 ./nexus-server data/node2/wal.log localhost:8002 localhost:8001,localhost:8003
+PORT=8003 ./nexus-server data/node3/wal.log localhost:8003 localhost:8001,localhost:8002
+```
+
+You can also validate a deployment manifest (a JSON array of node `host:port` addresses) with `nexus-admin`:
+
+```sh
+echo '["localhost:8001","localhost:8002","localhost:8003"]' > cluster.json
 go run ./cmd/nexus-admin check cluster.json
 ```
 
-Use canonical lower-case hostnames or IP addresses. The host in `NODE_ID` must resolve to a local interface and be reachable by the other voters. Pass `NEXUS_MEMBERSHIP=cluster.json` to each node so startup verifies its local `NODE_ID` and `PEERS` match the shared manifest. See [upgrading and migrating](docs/raft.md#upgrading-and-migrating) for `nexus-admin` upgrade, export, import, and verify workflows.
+Pass `NEXUS_MEMBERSHIP=cluster.json` to each node so startup verifies its local `NODE_ID` and `PEERS` derive the same `cluster_id`.
 
 Docker Compose is also supported:
 
@@ -74,6 +79,8 @@ make docker-down
 | `POST` | `/snapshot` | Persist state and compact the WAL |
 | `POST` | `/config/snapshot` | Set the automatic snapshot interval |
 | `GET` | `/raft/status` | Raft state and leader |
+| `POST` | `/raft/request-vote` | Raft `RequestVote` RPC |
+| `POST` | `/raft/append-entries` | Raft `AppendEntries` RPC |
 | `GET` | `/healthz` | Health check |
 | `GET` | `/readyz` | Readiness check |
 | `GET` | `/metrics` | Operational metrics |
@@ -85,5 +92,3 @@ Run tests directly with:
 ```sh
 go test -v -race ./...
 ```
-
-See the [architecture](docs/architecture.md), [Raft guide](docs/raft-election.md), [raft code map](docs/raft.md), and [consensus roadmap](docs/raft-roadmap.md) for more detail.

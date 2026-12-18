@@ -36,16 +36,6 @@ func run(args []string, out io.Writer) error {
 			return err
 		}
 		return json.NewEncoder(out).Encode(members)
-	case len(args) == 5 && args[0] == "upgrade":
-		members, err := raft.LoadDeployment(args[1])
-		if err != nil {
-			return err
-		}
-		m, ok := members[args[2]]
-		if !ok {
-			return errors.New("unknown local voter")
-		}
-		return upgradeLegacy(args[3], args[4], m)
 	case len(args) == 2 && args[0] == "export":
 		data, err := internal.ExportLegacy(args[1])
 		if err != nil {
@@ -69,7 +59,7 @@ func run(args []string, out io.Writer) error {
 		}
 		return transfer(strings.TrimSuffix(args[1], "/"), data, args[0] == "import")
 	default:
-		return errors.New("usage: nexus-admin check DEPLOYMENT | upgrade DEPLOYMENT ID SOURCE_WAL NEW_DIR | export SOURCE_WAL | import URL JSON | verify URL JSON")
+		return errors.New("usage: nexus-admin check DEPLOYMENT | export SOURCE_WAL | import URL JSON | verify URL JSON")
 	}
 }
 
