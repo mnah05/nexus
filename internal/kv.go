@@ -15,19 +15,23 @@ const DefaultSnapshotInterval = 5 * time.Minute
 // Periodically (default 5 min) the store is snapshotted to disk and
 // the log is cleared, keeping both bounded.
 type KV struct {
-	mu       sync.Mutex // serializes mutations and protects closed state
-	snapMu   sync.Mutex // serializes background snapshot executions
-	store    *Store[string]
-	wal      *WAL
-	snapPath string
-	interval time.Duration
-	stop     chan struct{}
-	wg       sync.WaitGroup
-	closed   bool
+	// Serialize worker replacement and shutdown across wg.Wait. The worker
+	// needs mu and snapMu to finish a snapshot, so neither can guard the wait.
+	workerMu          sync.Mutex
+	mu                sync.Mutex // serializes mutations and protects closed state
+	snapMu            sync.Mutex // serializes background snapshot executions
+	store             *Store[string]
+	wal               *WAL
+	snapPath          string
+	interval          time.Duration
+	stop              chan struct{}
+	wg                sync.WaitGroup
+	closed            bool
+	lastIdx, lastTerm uint64
+	beforeMutation    func() error
 }
 
-// NewKV opens (or creates) the WAL, recovers state, and starts the
-// periodic snapshot goroutine.
+// NewKV recovers local state. Start snapshots with SetTiming after Raft validation.
 func NewKV(walPath string) (*KV, error) {
 	wal, err := OpenWal(walPath)
 	if err != nil {
@@ -37,55 +41,60 @@ func NewKV(walPath string) (*KV, error) {
 		store:    NewMap[string](),
 		wal:      wal,
 		snapPath: walPath + ".snap",
-		interval: DefaultSnapshotInterval,
 	}
-	if err := kv.Recover(); err != nil {
+	if err := kv.recover(); err != nil {
 		_ = wal.Close()
 		return nil, err
 	}
-	kv.startSnapshooter()
+
 	return kv, nil
 }
 
-// Recover restores state on startup: it loads the latest snapshot and
-// then replays subsequent WAL entries on top.
-// It also sets the WAL's nextIdx to be strictly monotonic.
-func (kv *KV) Recover() error {
+func (kv *KV) recover() error {
 	snap, err := LoadSnapshot[string](kv.snapPath)
 	if err != nil {
 		return fmt.Errorf("kv: load snapshot: %w", err)
 	}
-
+	if (snap.LastIdx == 0) != (snap.LastTerm == 0) || (snap.LastIdx == 0 && len(snap.Entries) > 0) {
+		return fmt.Errorf("kv: invalid snapshot watermark, use offline migration for legacy data")
+	}
 	for k, v := range snap.Entries {
 		kv.store.Set(k, v)
 	}
-
+	kv.lastIdx, kv.lastTerm = snap.LastIdx, snap.LastTerm
 	entries, err := kv.wal.ReadAll()
 	if err != nil {
 		return fmt.Errorf("kv: read wal: %w", err)
 	}
-
-	maxIdx := snap.LastIdx
+	var prev uint64
 	for _, e := range entries {
-		if e.Idx > snap.LastIdx {
-			switch e.Op {
-			case OpSet:
-				kv.store.Set(e.Key, e.Val)
-			case OpDel:
-				kv.store.Del(e.Key)
-			default:
-				return fmt.Errorf("kv: recover: unknown op %q at idx %d", e.Op, e.Idx)
+		if !e.valid() || e.Term < prev {
+			return fmt.Errorf("kv: invalid record %d, use offline migration for legacy data", e.Idx)
+		}
+		prev = e.Term
+		if e.Idx <= snap.LastIdx {
+			if e.Term > snap.LastTerm || (e.Idx == snap.LastIdx && e.Term != snap.LastTerm) {
+				return fmt.Errorf("kv: WAL disagrees with snapshot at %d", e.Idx)
 			}
+			continue
 		}
-		if e.Idx > maxIdx {
-			maxIdx = e.Idx
+		if e.Idx != kv.lastIdx+1 || e.Term < kv.lastTerm {
+			return fmt.Errorf("kv: inconsistent WAL at %d", e.Idx)
 		}
+		kv.apply(e)
 	}
-
-	// Ensure next index is monotonic
-	kv.wal.SetNextIdx(maxIdx + 1)
-	slog.Info("kv recovered", "snapshot_keys", len(snap.Entries), "wal_entries", len(entries), "next_idx", maxIdx+1)
+	kv.wal.SetNextIdx(kv.lastIdx + 1)
 	return nil
+}
+
+func (kv *KV) apply(e WALEntry) {
+	switch e.Op {
+	case OpSet:
+		kv.store.Set(e.Key, e.Val)
+	case OpDel:
+		kv.store.Del(e.Key)
+	}
+	kv.lastIdx, kv.lastTerm = e.Idx, e.Term
 }
 
 // Get reads straight from the in-memory store (reads never touch the WAL).
@@ -98,63 +107,35 @@ func (kv *KV) List() map[string]string {
 	return kv.store.Snapshot()
 }
 
-// Set appends to the WAL first, then applies to the store.
-// Returns the WAL index of the written entry.
-func (kv *KV) Set(key, val string) (uint64, error) {
-	kv.mu.Lock()
-	defer kv.mu.Unlock()
-	if kv.closed {
-		return 0, ErrClosed
-	}
-	idx, err := kv.wal.Append(OpSet, 0, key, val)
-	if err != nil {
-		return 0, err
-	}
-	kv.store.Set(key, val)
-	return idx, nil
-}
-
-// Del logs the delete before removing the key from the store.
-func (kv *KV) Del(key string) (uint64, error) {
-	kv.mu.Lock()
-	defer kv.mu.Unlock()
-	if kv.closed {
-		return 0, ErrClosed
-	}
-	idx, err := kv.wal.Append(OpDel, 0, key, "")
-	if err != nil {
-		return 0, err
-	}
-	kv.store.Del(key)
-	return idx, nil
-}
-
-// ApplyRaft persists and applies a committed Raft entry using the Raft index
-// and term rather than allocating unrelated local WAL metadata.
-func (kv *KV) ApplyRaft(op string, idx uint64, term int, key, val string) error {
+// ApplyRaft publishes one committed command after its WAL record is durable.
+func (kv *KV) ApplyRaft(op string, idx, term uint64, key, val string) error {
 	kv.mu.Lock()
 	defer kv.mu.Unlock()
 	if kv.closed {
 		return ErrClosed
 	}
-	if op != "SET" && op != "DEL" {
-		return fmt.Errorf("kv: unknown raft operation %q", op)
+	e := WALEntry{Idx: idx, Term: term, Op: OpType(op), Key: key, Val: val}
+	if !e.valid() || idx != kv.lastIdx+1 || term < kv.lastTerm {
+		return fmt.Errorf("kv: invalid application %s at (%d,%d)", op, idx, term)
 	}
-	if err := kv.wal.AppendAt(idx, OpType(op), term, key, val); err != nil {
+	if err := kv.wal.AppendAt(idx, e.Op, term, key, val); err != nil {
 		return err
 	}
-	switch op {
-	case "SET":
-		kv.store.Set(key, val)
-	case "DEL":
-		kv.store.Del(key)
+	if kv.beforeMutation != nil {
+		if err := kv.beforeMutation(); err != nil {
+			return err
+		}
 	}
+	kv.apply(e)
 	return nil
 }
 
+func (kv *KV) LastIdx() uint64  { kv.mu.Lock(); defer kv.mu.Unlock(); return kv.lastIdx }
+func (kv *KV) LastTerm() uint64 { kv.mu.Lock(); defer kv.mu.Unlock(); return kv.lastTerm }
+
 // Snapshot persists the store to disk without blocking concurrent writes.
 // kv.mu is only held briefly to copy the in-memory map and capture the WAL watermark.
-// The JSON serialization, disk file write, and WAL compaction proceed concurrently with Set/Del.
+// The JSON serialization, disk file write, and WAL compaction proceed concurrently with ApplyRaft.
 func (kv *KV) Snapshot() error {
 	kv.snapMu.Lock()
 	defer kv.snapMu.Unlock()
@@ -166,13 +147,13 @@ func (kv *KV) Snapshot() error {
 		return ErrClosed
 	}
 	entries := kv.store.Snapshot()
-	watermark := kv.wal.LastIdx()
+	watermark, term := kv.lastIdx, kv.lastTerm
 	kv.mu.Unlock()
 
 	// 2. Perform disk I/O and JSON serialization WITHOUT holding kv.mu!
-	// Mutations (Set/Del) continue concurrently without delay.
+	// Mutations (ApplyRaft) continue concurrently without delay.
 	snap := Snapshot[string]{
-		LastIdx: watermark,
+		LastIdx: watermark, LastTerm: term,
 		Entries: entries,
 	}
 	if err := SaveSnapshot(kv.snapPath, snap); err != nil {
@@ -195,6 +176,9 @@ func (kv *KV) SetTiming(d time.Duration) error {
 		return fmt.Errorf("kv: interval must be >= 0")
 	}
 
+	kv.workerMu.Lock()
+	defer kv.workerMu.Unlock()
+
 	kv.mu.Lock()
 	if kv.closed {
 		kv.mu.Unlock()
@@ -212,9 +196,7 @@ func (kv *KV) SetTiming(d time.Duration) error {
 
 	if d > 0 {
 		kv.mu.Lock()
-		if !kv.closed {
-			kv.startSnapshooterLocked()
-		}
+		kv.startSnapshooterLocked()
 		kv.mu.Unlock()
 	}
 	return nil
@@ -236,17 +218,20 @@ func (kv *KV) Closed() bool {
 
 // KeyCount returns the current number of keys in the in-memory store.
 func (kv *KV) KeyCount() int {
-	return len(kv.store.Snapshot())
+	return kv.store.Len()
 }
 
 // NextIdx returns the index that the next mutation will receive.
 func (kv *KV) NextIdx() uint64 {
-	return kv.wal.NextIdx()
+	return kv.LastIdx() + 1
 }
 
 // Close gracefully stops the snapshot worker, waits for any in-flight snapshot,
 // marks the service closed, and closes the WAL file cleanly.
 func (kv *KV) Close() error {
+	kv.workerMu.Lock()
+	defer kv.workerMu.Unlock()
+
 	kv.mu.Lock()
 	if kv.closed {
 		kv.mu.Unlock()
@@ -274,16 +259,6 @@ func (kv *KV) Close() error {
 	}
 	slog.Info("kv closed cleanly")
 	return nil
-}
-
-// startSnapshooter launches the goroutine that snapshots every interval.
-func (kv *KV) startSnapshooter() {
-	kv.mu.Lock()
-	defer kv.mu.Unlock()
-	if kv.closed || kv.interval <= 0 {
-		return
-	}
-	kv.startSnapshooterLocked()
 }
 
 func (kv *KV) startSnapshooterLocked() {

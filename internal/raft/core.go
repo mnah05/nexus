@@ -66,7 +66,8 @@ func DefaultRaftConfig(id string, peers []string) *RaftConfig {
 // RequestArgs is the RequestVote payload a candidate sends to each peer.
 // LastLogIndex and LastLogTerm let a voter reject a candidate whose log is behind.
 type RequestArgs struct {
-	Term         int64  `json:"term"`
+	ClusterID    string `json:"cluster_id"`
+	Term         uint64 `json:"term"`
 	CandidateID  string `json:"candidate_id"`
 	LastLogIndex uint64 `json:"last_log_index"`
 	LastLogTerm  uint64 `json:"last_log_term"`
@@ -75,15 +76,18 @@ type RequestArgs struct {
 // RequestReply is a peer's response to RequestArgs. A higher Term means the
 // candidate is stale and must step down.
 type RequestReply struct {
-	Term        int64 `json:"term"`
-	VoteGranted bool  `json:"vote_granted"`
+	ClusterID   string `json:"cluster_id"`
+	VoterID     string `json:"voter_id"`
+	Term        uint64 `json:"term"`
+	VoteGranted bool   `json:"vote_granted"`
 }
 
 // AppendArgs is sent by the leader for heartbeats and log replication. An empty
 // Entries slice is a heartbeat. PrevLogIndex/PrevLogTerm let the follower verify
 // that its log matches the leader's right before the new entries.
 type AppendArgs struct {
-	Term         int64      `json:"term"`
+	ClusterID    string     `json:"cluster_id"`
+	Term         uint64     `json:"term"`
 	LeaderID     string     `json:"leader_id"`
 	PrevLogIndex uint64     `json:"prev_log_index"`
 	PrevLogTerm  uint64     `json:"prev_log_term"`
@@ -93,8 +97,11 @@ type AppendArgs struct {
 
 // AppendReply is a follower's response to AppendArgs.
 type AppendReply struct {
-	Term    int64 `json:"term"`
-	Success bool  `json:"success"`
+	ClusterID     string `json:"cluster_id"`
+	VoterID       string `json:"voter_id"`
+	Term          uint64 `json:"term"`
+	Success       bool   `json:"success"`
+	ConflictIndex uint64 `json:"conflict_index,omitempty"`
 }
 
 // NodeTransport sends Raft RPCs to peers. Implemented over HTTP in production
@@ -104,65 +111,73 @@ type NodeTransport interface {
 	AppendEntries(ctx context.Context, addr string, args AppendArgs) (AppendReply, error)
 }
 
-// ApplyStore applies committed log entries to the local key-value store. Get is
-// included because any node, including a read replica, can serve reads.
-type ApplyStore interface {
-	Set(key, val string) (uint64, error)
-	Get(key string) (string, bool)
-	Del(key string) (uint64, error)
-}
-
 // OpType identifies a replicated key/value mutation.
 type OpType string
 
 const (
-	OpSet OpType = "SET"
-	OpDel OpType = "DEL"
+	OpSet  OpType = "SET"
+	OpDel  OpType = "DEL"
+	OpNoop OpType = "NOOP"
 )
 
 // WALEntry is the replicated command stored in the Raft log.
 type WALEntry struct {
 	Idx  uint64
 	Op   OpType
-	Term int
+	Term uint64
 	Key  string
 	Val  string
 }
 
-// RaftNode is a single cluster member. Config, Store and Transport are injected
-// at construction; all consensus state below is guarded by mu.
+// serial orders term, vote, log and commit changes. Always take it before
+// mu. Drop mu during storage I/O so status, heartbeats and apply can progress.
 type RaftNode struct {
-	Config    *RaftConfig
-	Store     ApplyStore
-	Transport NodeTransport
+	Config     *RaftConfig
+	membership Membership
+	store      PersistentStore
+	transport  NodeTransport
+	storage    *fileStorage
 
-	mu sync.Mutex
-	// proposalMu keeps proposals ordered through replication, commitment, and
-	// application. Raft log entries must be applied in index order.
-	proposalMu sync.Mutex
-	state      RaftNodeState
-	currTerm   int64
-	votedFor   string // candidate voted for in currTerm; empty if none
-	leaderID   string
+	serial               sync.Mutex
+	mu                   sync.Mutex
+	running              bool
+	draining             bool
+	state                RaftNodeState
+	currTerm             uint64
+	votedFor, leaderID   string
+	lastContact          time.Time
+	logEntries           []WALEntry
+	commitIndex, applied uint64
 
-	LastHeartbeat time.Time // last contact from a leader; drives the election timeout
-	wg            sync.WaitGroup
-
-	logEntries   []WALEntry
-	lastLogIndex uint64 // sent in RequestArgs to prove log freshness
-	lastLogTerm  uint64
-
-	commitIndex uint64 // highest log index known to be committed
-
-	ctx    context.Context // cancelled by Close to stop background loops
-	cancel context.CancelFunc
+	// A leader owns one replication worker per peer for its term.
+	progress   map[string]*progress
+	changed    chan struct{}
+	commitWake chan struct{}
+	applyWake  chan struct{}
+	proposals  chan proposal
+	ctx        context.Context
+	cancel     context.CancelFunc
+	wg         sync.WaitGroup
 }
 
-// RaftStatus is a consistent snapshot of a node's public consensus state.
+type progress struct {
+	wake        chan struct{}
+	next, match uint64
+	contact     time.Time
+}
+
+type proposal struct {
+	entry    WALEntry
+	assigned chan uint64
+}
+
 type RaftStatus struct {
-	ID       string
-	Role     RaftNodeState
-	Term     int64
-	LeaderID string
-	Peers    []string
+	ID                                                string
+	Role                                              RaftNodeState
+	Term                                              uint64
+	LeaderID                                          string
+	Peers                                             []string
+	ClusterID                                         string
+	LastIndex, CommitIndex, AppliedIndex, AppliedTerm uint64
+	Writable                                          bool
 }
