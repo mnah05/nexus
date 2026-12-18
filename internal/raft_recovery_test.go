@@ -232,3 +232,47 @@ func TestKVAndWALInterruptionRecovery(t *testing.T) {
 		})
 	}
 }
+
+func TestMaskedWALCorruption(t *testing.T) {
+	c := newCluster(t, 1)
+	m := c.members[0]
+	m.node.Run()
+	c.leader()
+	writeCommand(t, m, "set", "x", "first")
+	writeCommand(t, m, "set", "x", "second")
+	m.stop(t)
+	raw, err := os.ReadFile(m.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	broken := bytes.Replace(raw, []byte("first"), []byte("other"), 1)
+	if bytes.Equal(raw, broken) {
+		t.Fatal("missing first command")
+	}
+	if err := os.WriteFile(m.path, broken, 0600); err != nil {
+		t.Fatal(err)
+	}
+	kv, err := NewKV(m.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer kv.Close()
+	if n, err := raft.OpenNode(t.Context(), m.id, nil, kv, nil, m.path+".raft"); err == nil {
+		n.Close()
+		t.Fatal("accepted overwritten WAL command inconsistent with retained Raft history")
+	}
+	if got, err := os.ReadFile(m.path); err != nil || !bytes.Equal(got, broken) {
+		t.Fatal("WAL changed on rejection")
+	}
+}
+
+func TestExportLegacyCRLF(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "standalone")
+	if err := os.WriteFile(path, []byte("1,SET,0,key,\"a\r\nb\"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ExportLegacy(path)
+	if err != nil || got["key"] != "a\r\nb" {
+		t.Fatalf("legacy value %q, error %v", got["key"], err)
+	}
+}

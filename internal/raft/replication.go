@@ -8,7 +8,7 @@ import (
 )
 
 // ReplicateEntry [LEADER] is the client write entry point. It validates the
-// command, appends it to the leader's log via AppendEntries, and blocks until
+// command, hands it to the leader's proposal loop, and blocks until
 // a quorum commits the entry and applyLoop writes it to PersistentStore.
 func (n *Node) ReplicateEntry(ctx context.Context, e WALEntry) (uint64, error) {
 	if err := ctx.Err(); err != nil {
@@ -35,32 +35,75 @@ func (n *Node) ReplicateEntry(ctx context.Context, e WALEntry) (uint64, error) {
 	wait, cancel := context.WithTimeout(ctx, max(time.Second, 10*n.Config.RequestTimeout))
 	defer cancel()
 
-	// Step 1: Append the entry to the leader's own log and wake peer replicators.
-	entries := []WALEntry{e}
-	reply, err := n.AppendEntries(wait, AppendArgs{
-		ClusterID: n.membership.ClusterID,
-		Term:      term,
-		LeaderID:  n.membership.ID,
-		Entries:   entries,
-	})
-	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
-			return 0, ErrNoQuorum
+	// After handoff a disconnect only interrupts the caller's wait.
+	p := proposal{entry: e, assigned: make(chan uint64, 1)}
+	timeout := func() error {
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
-		return 0, err
+		return ErrNoQuorum
 	}
-	if !reply.Success {
-		return 0, ErrNotLeader
+	select {
+	case n.proposals <- p:
+	case <-wait.Done():
+		return 0, timeout()
+	case <-n.ctx.Done():
+		return 0, n.ctx.Err()
 	}
-	// Step 2: Block until a quorum replicates the entry, commitIndex advances,
-	// and applyLoop writes it to KV.
-	if err := n.waitApplied(wait, entries[0].Idx, term); err != nil {
-		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
-			return 0, ErrNoQuorum
+	select {
+	case index := <-p.assigned:
+		if index == 0 {
+			return 0, ErrNotLeader
 		}
-		return 0, err
+		if err := n.waitApplied(wait, index, term); err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				return 0, timeout()
+			}
+			return 0, err
+		}
+		return index, nil
+	case <-wait.Done():
+		return 0, timeout()
+	case <-n.ctx.Done():
+		return 0, n.ctx.Err()
 	}
-	return entries[0].Idx, nil
+}
+
+type proposal struct {
+	entry    WALEntry
+	assigned chan uint64
+}
+
+// proposalLoop serializes leader disk work independently of peer workers.
+// A wake is just a hint. Recompute quorum from the current term under lock.
+func (n *Node) proposalLoop() {
+	for {
+		var p proposal
+		select {
+		case <-n.ctx.Done():
+			return
+		case p = <-n.proposals:
+		case <-n.commitWake:
+		}
+		n.serial.Lock()
+		n.mu.Lock()
+		var index uint64
+		if n.Ready() && n.state == Leader {
+			if p.assigned == nil {
+				n.advanceCommitLocked()
+			} else if !n.draining && n.currTerm == p.entry.Term {
+				entries := []WALEntry{p.entry}
+				if n.appendLeaderLocked(entries) {
+					index = entries[0].Idx
+				}
+			}
+		}
+		n.mu.Unlock()
+		n.serial.Unlock()
+		if p.assigned != nil {
+			p.assigned <- index
+		}
+	}
 }
 
 // appendLeaderLocked [LEADER] assigns sequential log indices to new entries on
@@ -119,7 +162,8 @@ func (n *Node) replicator(peer string, term uint64, p *progress) {
 			return
 		}
 		prev := p.next - 1
-		end := min(prev+32, uint64(len(n.logEntries)))
+		limit := min(prev+32, uint64(len(n.logEntries)))
+		end := prev + uint64(batchSize(n.logEntries[prev:limit]))
 		entries := append([]WALEntry(nil), n.logEntries[prev:end]...)
 		a := AppendArgs{ClusterID: n.membership.ClusterID, LeaderID: n.membership.ID, Term: term, LeaderCommit: n.commitIndex, PrevLogIndex: prev, PrevLogTerm: n.termAt(prev), Entries: entries}
 		n.mu.Unlock()
@@ -147,28 +191,18 @@ func (n *Node) replicator(peer string, term uint64, p *progress) {
 		if r.Term == term {
 			if r.Success {
 				p.contact = time.Now()
-				shouldAdvance := false
+
 				if len(entries) > 0 {
 					// Peer persisted up through end; advance its watermarks.
 					p.match = end
 					p.next = end + 1
-					shouldAdvance = end > n.commitIndex
+					if end > n.commitIndex {
+						signal(n.commitWake)
+					}
 				}
 				// Pipeline immediately if more entries remain or the peer needs our newer commitIndex.
 				if end < uint64(len(n.logEntries)) || a.LeaderCommit < n.commitIndex {
 					signal(p.wake)
-				}
-				// Re-check quorum commit under serial -> mu so commitIndex advances if a majority now has end.
-				if shouldAdvance {
-					n.mu.Unlock()
-					n.serial.Lock()
-					n.mu.Lock()
-					if n.Ready() && n.state == Leader && n.currTerm == term {
-						n.advanceCommitLocked()
-					}
-					n.mu.Unlock()
-					n.serial.Unlock()
-					continue
 				}
 			} else if r.ConflictIndex > 0 && r.ConflictIndex <= prev && r.ConflictIndex > p.match {
 				// Peer's log diverged or is missing entries; jump p.next back and retry.
@@ -182,21 +216,10 @@ func (n *Node) replicator(peer string, term uint64, p *progress) {
 
 var errMembership = errors.New("raft: wrong cluster or sender")
 
-// AppendEntries has two distinct callers/paths:
-//  1. LEADER (local == true): Called internally by the leader itself (with
-//     LeaderID == self and Entries[0].Idx == 0) to assign log indices and
-//     persist new client/noop entries locally via appendLeaderLocked.
-//  2. FOLLOWER (local == false): Called by a peer's transport receiving an RPC
-//     from a remote leader (heartbeats or log replication).
-//     - A Candidate or stale Leader with a lower term steps down via observeTermLocked.
-//     - A same-term Candidate steps down to Follower when n.state != Follower.
-//     - A current Leader receiving a stale leader's RPC (a.Term < n.currTerm)
-//       rejects it and returns its higher Term so the old leader steps down.
+// AppendEntries handles only peer RPCs. Local proposals never come from
+// the wire, even when the sender names this node.
 func (n *Node) AppendEntries(ctx context.Context, a AppendArgs) (AppendReply, error) {
-	// local is true only when this node itself is proposing new entries (Idx == 0
-	// signals that indices have not been assigned yet).
-	local := a.LeaderID == n.membership.ID && a.ClusterID == n.membership.ClusterID && len(a.Entries) > 0 && a.Entries[0].Idx == 0
-	if !local && !n.membership.accepts(a.LeaderID, a.ClusterID) {
+	if !n.membership.accepts(a.LeaderID, a.ClusterID) {
 		return AppendReply{}, errMembership
 	}
 	n.serial.Lock()
@@ -207,16 +230,6 @@ func (n *Node) AppendEntries(ctx context.Context, a AppendArgs) (AppendReply, er
 	n.mu.Lock()
 	defer n.mu.Unlock()
 
-	// LEADER PATH: append new entries to the leader's own log and trigger replication.
-	if local {
-		r := AppendReply{Term: n.currTerm, ClusterID: n.membership.ClusterID, VoterID: n.membership.ID}
-		if n.Ready() && !n.draining && n.state == Leader && a.Term == n.currTerm {
-			r.Success = n.appendLeaderLocked(a.Entries)
-		}
-		return r, nil
-	}
-
-	// FOLLOWER PATH: handle an AppendEntries RPC from a remote leader.
 	// Step down to Follower if the sender has a higher term.
 	if err := n.observeTermLocked(a.Term); err != nil {
 		return AppendReply{}, err

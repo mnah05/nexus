@@ -264,3 +264,12 @@ func TestPendingProposalSurvivesLostQuorum(t *testing.T) {
 		t.Fatal(st)
 	}
 }
+
+func (s *recordingStore) ValidateHistory(prefix []WALEntry) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !slices.Equal(prefix, s.entries) {
+		return errors.New("unexpected recovered prefix")
+	}
+	return nil
+}

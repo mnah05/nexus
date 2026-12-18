@@ -16,8 +16,10 @@ data races under the race detector.
 | `TestStoreGetSet` | Basic set/get round-trip; missing keys return `(zero, false)` |
 | `TestStoreSetOverwrite` | Setting an existing key replaces the value |
 | `TestStoreDel` | Delete removes the key; deleting a missing key is a safe no-op |
-| `TestStoreConcurrent` | 8 writer goroutines × 10k ops hammering the same key — passes only if locking is correct |
+| `TestStoreConcurrent` | Eight goroutines set and read the same key while four delete it. Each loops 10,000 times |
 | `TestStoreGenericTypes` | Works with `string` and struct value types |
+| `TestSnapshotGenericTypes` | Round trips integer and struct values and loads an absent snapshot |
+| `TestSnapshotAtomic` | Checks that the target exists and the temporary file is gone after a successful save |
 
 ## Design note
 

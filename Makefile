@@ -1,4 +1,4 @@
-.PHONY: help build run test cluster-start cluster-status cluster-stop cluster-clean open-ui clean
+.PHONY: smoke docker-up docker-down help build run test cluster-start cluster-status cluster-stop cluster-clean open-ui clean
 
 # Default binary name
 BIN := nexus-server
@@ -18,30 +18,40 @@ help: ## Show this help message
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "  $(GREEN)%-18s$(RESET) %s\n", $$1, $$2}'
 	@echo ""
 
-build: ## Build the standalone Nexus binary with embedded web UI
+build: ## Build the Nexus server binary with embedded web UI
 	@echo "$(CYAN)Building $(BIN)...$(RESET)"
-	@go build -o $(BIN) main.go
+	@go build -o $(BIN) .
 	@echo "$(GREEN)Build complete: ./$(BIN)$(RESET)"
 
-run: build ## Run a standalone single node on :8080
-	@echo "$(GREEN)Starting Nexus standalone on http://localhost:8080$(RESET)"
+run: build ## Run a one-voter Raft node on :8080
+	@echo "$(GREEN)Starting one-voter Nexus Raft node on http://localhost:8080$(RESET)"
 	@./$(BIN) wal.log
+
+smoke: ## Run isolated 1, 3, 5 and 7 voter HTTP process tests
+	@python3 scripts/smoke.py
 
 test: ## Run unit and race tests across all packages
 	@echo "$(CYAN)Running tests with race detector...$(RESET)"
 	@go test -v -race ./...
 
-cluster-start: build ## Start a 3-node Raft consensus cluster in the background (:8001, :8002, :8003)
-	@echo "$(CYAN)Stopping any previously running cluster nodes...$(RESET)"
-	@-pkill -f $(BIN) 2>/dev/null || true
+cluster-start: build ## Start the local 3-node Raft demo cluster (:8001, :8002, :8003)
+	@for p in 8001 8002 8003; do \
+		if curl -s --max-time 1 "http://127.0.0.1:$$p/healthz" >/dev/null; then \
+			echo "Port $$p already in use. Stop the existing demo before starting another."; exit 1; \
+		fi; \
+	done
 	@mkdir -p /tmp/nexus_cluster
 	@echo "$(GREEN)Launching Node 1 on :8001 (Leader candidate)...$(RESET)"
-	@PORT=8001 NODE_ID=localhost:8001 PEERS=localhost:8002,localhost:8003 ./$(BIN) /tmp/nexus_cluster/n1.wal > /tmp/nexus_cluster/n1.log 2>&1 &
+	@NEXUS_DEMO=1 PORT=8001 NODE_ID=localhost:8001 PEERS=localhost:8002,localhost:8003 ./$(BIN) /tmp/nexus_cluster/n1.wal > /tmp/nexus_cluster/n1.log 2>&1 &
 	@echo "$(GREEN)Launching Node 2 on :8002 (Follower replica)...$(RESET)"
-	@PORT=8002 NODE_ID=localhost:8002 PEERS=localhost:8001,localhost:8003 ./$(BIN) /tmp/nexus_cluster/n2.wal > /tmp/nexus_cluster/n2.log 2>&1 &
+	@NEXUS_DEMO=1 PORT=8002 NODE_ID=localhost:8002 PEERS=localhost:8001,localhost:8003 ./$(BIN) /tmp/nexus_cluster/n2.wal > /tmp/nexus_cluster/n2.log 2>&1 &
 	@echo "$(GREEN)Launching Node 3 on :8003 (Follower replica)...$(RESET)"
-	@PORT=8003 NODE_ID=localhost:8003 PEERS=localhost:8001,localhost:8002 ./$(BIN) /tmp/nexus_cluster/n3.wal > /tmp/nexus_cluster/n3.log 2>&1 &
-	@sleep 1.5
+	@NEXUS_DEMO=1 PORT=8003 NODE_ID=localhost:8003 PEERS=localhost:8001,localhost:8002 ./$(BIN) /tmp/nexus_cluster/n3.wal > /tmp/nexus_cluster/n3.log 2>&1 &
+	@for attempt in $$(seq 1 100); do \
+		for p in 8001 8002 8003; do \
+			if curl -fsS --max-time 1 "http://127.0.0.1:$$p/raft/status" 2>/dev/null | grep -q '"writable":true'; then exit 0; fi; \
+		done; sleep 0.1; \
+	done; echo "No writable demo leader. Check /tmp/nexus_cluster/n*.log"; exit 1
 	@$(MAKE) cluster-status
 	@echo ""
 	@echo "$(YELLOW)Open http://localhost:8001 in your browser to view the live dashboard!$(RESET)"
@@ -55,9 +65,19 @@ cluster-status: ## Check the Raft role, term, and leader across all 3 nodes
 		echo ""; \
 	done
 
-cluster-stop: ## Gracefully terminate all running cluster nodes
-	@echo "$(YELLOW)Stopping running Nexus nodes...$(RESET)"
-	@-pkill -f "nexus-" 2>/dev/null && echo "$(GREEN)All cluster nodes stopped.$(RESET)" || echo "No nodes were running."
+cluster-stop: ## Gracefully stop only the local Nexus demo
+	@for p in 8001 8002 8003; do \
+		url="http://127.0.0.1:$$p/admin"; \
+		if [ "$$(curl -fs --max-time 1 "$$url/demo")" = '["8001","8002","8003"]' ]; then \
+			curl -fsS --max-time 2 -X POST "$$url/shutdown" || exit 1; \
+		fi; \
+	done
+	@for p in 8001 8002 8003; do \
+		for attempt in $$(seq 1 100); do \
+			curl -fs --max-time 1 "http://127.0.0.1:$$p/admin/demo" >/dev/null || break; sleep 0.1; \
+		done; \
+		if curl -fs --max-time 1 "http://127.0.0.1:$$p/admin/demo" >/dev/null; then exit 1; fi; \
+	done
 
 cluster-clean: cluster-stop ## Stop cluster and remove all temporary cluster WAL files
 	@rm -rf /tmp/nexus_cluster
@@ -68,7 +88,7 @@ open-ui: ## Open the Web Dashboard in your default browser
 	@open http://localhost:8001 || xdg-open http://localhost:8001 || echo "Open http://localhost:8001 in your browser"
 
 clean: cluster-clean ## Clean built binaries and local WAL files
-	@rm -f $(BIN) nexus-cluster nexus-server wal.log *.log.snap *.snap.tmp
+	@rm -f $(BIN) nexus-cluster nexus-server wal.log wal.log.raft wal.log.raft.log wal.log.raft.tmp-* *.log.snap *.snap.tmp
 	@echo "$(GREEN)Clean complete.$(RESET)"
 
 docker-up: ## Start the 3-node cluster using Docker Compose

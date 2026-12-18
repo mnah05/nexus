@@ -11,6 +11,9 @@ import (
 	"time"
 )
 
+// MaxAppendBytes allows a 1 MiB value even after JSON escaping.
+const MaxAppendBytes = 8 << 20
+
 const (
 	requestVotePath   = "/raft/request-vote"
 	appendEntriesPath = "/raft/append-entries"
@@ -24,7 +27,11 @@ type httpTransport struct {
 
 // NewHTTPTransport returns a NodeTransport that talks to peers over HTTP.
 func NewHTTPTransport(timeout time.Duration) NodeTransport {
-	return &httpTransport{client: &http.Client{Timeout: timeout}}
+	return &httpTransport{client: &http.Client{
+		Timeout: timeout,
+		// Never forward replicated data to a redirect target.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}}
 }
 
 // RequestVote asks a peer for its vote.
@@ -36,13 +43,40 @@ func (t *httpTransport) RequestVote(ctx context.Context, addr string, args Reque
 	return reply, nil
 }
 
-// AppendEntries sends a heartbeat or log entries to a peer.
-func (t *httpTransport) AppendEntries(ctx context.Context, addr string, args AppendArgs) (AppendReply, error) {
-	var reply AppendReply
-	if err := t.post(ctx, addr, appendEntriesPath, args, &reply); err != nil {
-		return AppendReply{}, err
+// Keep each replication attempt within one HTTP batch so successful
+// prefixes advance peer progress before the next RPC deadline starts.
+func batchSize(entries []WALEntry) int {
+	count, size := 0, 0
+	for _, e := range entries {
+		size += len(e.Key) + len(e.Val)
+		if count > 0 && (size > 1<<20 || count >= 128) {
+			break
+		}
+		count++
 	}
-	return reply, nil
+	return count
+}
+
+// AppendEntries is called by the LEADER's replicator to send a heartbeat or
+// log entries over HTTP to a peer's AppendEntries handler.
+func (t *httpTransport) AppendEntries(ctx context.Context, addr string, args AppendArgs) (AppendReply, error) {
+	// Split pending suffixes so a long outage cannot produce an unbounded
+	// request. Only the last successful batch acknowledges the proposal.
+	for {
+		count := batchSize(args.Entries)
+		batch := args
+		batch.Entries = args.Entries[:count]
+		var reply AppendReply
+		if err := t.post(ctx, addr, appendEntriesPath, batch, &reply); err != nil {
+			return AppendReply{}, err
+		}
+		if !reply.Success || reply.Term != args.Term || count == len(args.Entries) {
+			return reply, nil
+		}
+		last := batch.Entries[count-1]
+		args.PrevLogIndex, args.PrevLogTerm = last.Idx, uint64(last.Term)
+		args.Entries = args.Entries[count:]
+	}
 }
 
 // post marshals args as JSON, POSTs it to addr+path, and decodes the response
@@ -70,11 +104,10 @@ func (t *httpTransport) post(ctx context.Context, addr, path string, args, out a
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return fmt.Errorf("raft: %s %s returned HTTP %d: %s", addr, path, resp.StatusCode, strings.TrimSpace(string(body)))
+		return fmt.Errorf("raft: %s %s returned HTTP %d", addr, path, resp.StatusCode)
 	}
 
-	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(out); err != nil {
 		return fmt.Errorf("raft: decode %s response: %w", path, err)
 	}
 	return nil

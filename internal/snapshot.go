@@ -2,14 +2,17 @@ package internal
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
+	"path/filepath"
 )
 
 // Snapshot is the on-disk wire format: a full copy of the key-value map
 // along with the last applied WAL index.
 type Snapshot[V any] struct {
-	LastIdx uint64       `json:"last_idx,omitempty"`
-	Entries map[string]V `json:"entries"`
+	LastIdx  uint64       `json:"last_idx"`
+	LastTerm uint64       `json:"last_term"`
+	Entries  map[string]V `json:"entries"`
 }
 
 // SaveSnapshot atomically persists a snapshot via temp file + rename,
@@ -19,11 +22,44 @@ func SaveSnapshot[V any](path string, snap Snapshot[V]) error {
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0644); err != nil {
+	f, err := replaceFile(path, func(f *os.File) error {
+		_, err := f.Write(b)
+		return err
+	})
+	if f == nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	return errors.Join(err, f.Close())
+}
+
+// After rename the caller owns the new descriptor even if directory sync
+// fails. A WAL must never resume appending to the replaced inode.
+func replaceFile(path string, write func(*os.File) error) (*os.File, error) {
+	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return nil, err
+	}
+	if err = write(tmp); err == nil {
+		err = tmp.Sync()
+	}
+	if err == nil {
+		err = os.Rename(tmp.Name(), path)
+	}
+	if err != nil {
+		tmp.Close()
+		os.Remove(tmp.Name())
+		return nil, err
+	}
+	return tmp, syncParent(path)
+}
+
+func syncParent(path string) error {
+	dir, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Sync()
 }
 
 // LoadSnapshot restores a Snapshot from path. If no snapshot file exists,
@@ -41,7 +77,7 @@ func LoadSnapshot[V any](path string) (Snapshot[V], error) {
 		return Snapshot[V]{}, err
 	}
 	if s.Entries == nil {
-		s.Entries = make(map[string]V)
+		return Snapshot[V]{}, errors.New("snapshot: missing entries")
 	}
 	return s, nil
 }

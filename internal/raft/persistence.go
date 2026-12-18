@@ -10,9 +10,15 @@ import (
 	"time"
 )
 
-// PersistentStore is the durable state machine backed by KV and its WAL.
-type PersistentStore interface {
+// ApplyStore applies one committed entry in index order.
+type ApplyStore interface {
 	ApplyRaft(op string, idx, term uint64, key, val string) error
+}
+
+// PersistentStore also exposes the recovered history before timers start.
+type PersistentStore interface {
+	ApplyStore
+	ValidateHistory([]WALEntry) error
 	LastIdx() uint64
 	LastTerm() uint64
 	List() map[string]string
@@ -44,6 +50,10 @@ func OpenNode(ctx context.Context, id string, peers []string, kv PersistentStore
 		disk.Close()
 		return nil, fmt.Errorf("raft: %s KV applied (%d,%d) disagrees with log term %d, commit %d", id, applied, term, entries[applied-1].Term, h.CommitIndex)
 	}
+	if err := kv.ValidateHistory(entries[:applied]); err != nil {
+		disk.Close()
+		return nil, err
+	}
 	if !maps.Equal(StateAt(entries[:applied]), data) {
 		disk.Close()
 		return nil, errors.New("raft: recovered KV state disagrees with Raft history")
@@ -53,6 +63,7 @@ func OpenNode(ctx context.Context, id string, peers []string, kv PersistentStore
 		Config: DefaultConfig(id, m.Peers), membership: m, store: kv, transport: tr, storage: disk,
 		currTerm: h.CurrentTerm, votedFor: h.VotedFor, commitIndex: h.CommitIndex, applied: applied, logEntries: entries,
 		ctx: ctx, cancel: cancel, changed: make(chan struct{}), applyWake: make(chan struct{}, 1),
+		commitWake: make(chan struct{}, 1), proposals: make(chan proposal),
 	}
 	n.wg.Go(n.applyLoop)
 	signal(n.applyWake)

@@ -46,9 +46,9 @@
       <div class="side-foot">
         <div class="foot-row">
           <span class="foot-dot"></span>
-          <span>cluster online</span>
+          <span>local reads</span>
         </div>
-        <p class="foot-sub">localhost:8001 &ndash; :8003</p>
+        <p class="foot-sub">Followers can be stale</p>
       </div>
     </aside>
 
@@ -59,16 +59,13 @@
       <header class="page-head">
         <div class="head-left">
           <h1>Cluster Console</h1>
-          <p class="head-sub">Raft consensus &middot; monotonic WAL &middot; primary-read replicas</p>
+          <p class="head-sub">Raft consensus &middot; monotonic WAL &middot; local reads</p>
         </div>
 
         <div class="head-actions">
           <div class="node-target">
             <span class="node-label">Target</span>
             <div class="segmented-control" id="nodeSelector">
-              <button class="segment-btn" data-node="8001"><span class="status-dot"></span>8001</button>
-              <button class="segment-btn" data-node="8002"><span class="status-dot"></span>8002</button>
-              <button class="segment-btn" data-node="8003"><span class="status-dot"></span>8003</button>
               <button class="segment-btn" data-node="custom" id="customTargetBtn">custom</button>
             </div>
           </div>
@@ -79,7 +76,7 @@
 
           <span class="divider-v"></span>
 
-          <span class="status-chip" id="quorumStatusBadge">3/3 nodes</span>
+          <span class="status-chip" id="quorumStatusBadge">connecting</span>
 
           <div class="live-pill" id="livePill">
             <span class="pulse-core"></span>
@@ -101,7 +98,7 @@
           <header class="sec-head">
             <div class="sec-title">
               <h2>Cluster Topology</h2>
-              <p class="sec-sub">Election 300&ndash;500ms &middot; heartbeat 100ms &middot; quorum 2/3</p>
+              <p class="sec-sub">Loading membership…</p>
             </div>
             <div class="sec-tags">
               <span class="tag mono">term-aware</span>
@@ -110,104 +107,40 @@
           </header>
 
           <div class="node-cards-grid">
-            <!-- Node 1 -->
-            <div class="mesh-card" id="cardNode8001" data-port="8001">
+            <template id="nodeTemplate">
+            <div class="mesh-card" id="cardNode" data-port="">
               <div class="mesh-header">
                 <div class="mesh-node-id">
                   <span class="beacon"></span>
-                  <span class="name">node-01</span>
-                  <span class="port-tag">:8001</span>
+                  <span class="name">connecting</span>
+                  <span class="port-tag"></span>
                 </div>
-                <span class="role-pill follower" id="badge8001">follower</span>
+                <span class="role-pill follower" id="badge">–</span>
               </div>
               <div class="mesh-body">
                 <div class="metric-pair">
                   <span class="label">term</span>
-                  <span class="value font-mono" id="term8001">1</span>
+                  <span class="value font-mono" id="term">–</span>
                 </div>
                 <div class="metric-pair">
                   <span class="label">leader</span>
-                  <span class="value font-mono" id="leader8001">-</span>
+                  <span class="value font-mono" id="leader">-</span>
                 </div>
                 <div class="metric-pair">
-                  <span class="label">replication ping</span>
-                  <span class="value font-mono" id="ping8001">0ms</span>
+                  <span class="label">HTTP latency</span>
+                  <span class="value font-mono" id="ping">–</span>
                 </div>
               </div>
               <div class="mesh-footer">
                 <div class="node-actions">
-                  <button class="node-control-btn stop" data-node-action="shutdown" data-port="8001">stop</button>
-                  <button class="node-control-btn restart" data-node-action="restart" data-port="8001">restart</button>
+                  <button class="node-control-btn stop" data-node-action="shutdown" data-port="">stop</button>
+                  <button class="node-control-btn restart" data-node-action="restart" data-port="">restart</button>
                 </div>
                 <span class="indicator-active">targeted</span>
               </div>
             </div>
 
-            <!-- Node 2 -->
-            <div class="mesh-card" id="cardNode8002" data-port="8002">
-              <div class="mesh-header">
-                <div class="mesh-node-id">
-                  <span class="beacon"></span>
-                  <span class="name">node-02</span>
-                  <span class="port-tag">:8002</span>
-                </div>
-                <span class="role-pill follower" id="badge8002">follower</span>
-              </div>
-              <div class="mesh-body">
-                <div class="metric-pair">
-                  <span class="label">term</span>
-                  <span class="value font-mono" id="term8002">1</span>
-                </div>
-                <div class="metric-pair">
-                  <span class="label">leader</span>
-                  <span class="value font-mono" id="leader8002">-</span>
-                </div>
-                <div class="metric-pair">
-                  <span class="label">replication ping</span>
-                  <span class="value font-mono" id="ping8002">0ms</span>
-                </div>
-              </div>
-              <div class="mesh-footer">
-                <div class="node-actions">
-                  <button class="node-control-btn stop" data-node-action="shutdown" data-port="8002">stop</button>
-                  <button class="node-control-btn restart" data-node-action="restart" data-port="8002">restart</button>
-                </div>
-                <span class="indicator-active">targeted</span>
-              </div>
-            </div>
-
-            <!-- Node 3 -->
-            <div class="mesh-card" id="cardNode8003" data-port="8003">
-              <div class="mesh-header">
-                <div class="mesh-node-id">
-                  <span class="beacon"></span>
-                  <span class="name">node-03</span>
-                  <span class="port-tag">:8003</span>
-                </div>
-                <span class="role-pill follower" id="badge8003">follower</span>
-              </div>
-              <div class="mesh-body">
-                <div class="metric-pair">
-                  <span class="label">term</span>
-                  <span class="value font-mono" id="term8003">1</span>
-                </div>
-                <div class="metric-pair">
-                  <span class="label">leader</span>
-                  <span class="value font-mono" id="leader8003">-</span>
-                </div>
-                <div class="metric-pair">
-                  <span class="label">replication ping</span>
-                  <span class="value font-mono" id="ping8003">0ms</span>
-                </div>
-              </div>
-              <div class="mesh-footer">
-                <div class="node-actions">
-                  <button class="node-control-btn stop" data-node-action="shutdown" data-port="8003">stop</button>
-                  <button class="node-control-btn restart" data-node-action="restart" data-port="8003">restart</button>
-                </div>
-                <span class="indicator-active">targeted</span>
-              </div>
-            </div>
+            </template>
           </div>
 
           <!-- Stats strip -->
@@ -295,14 +228,14 @@
           <header class="sec-head">
             <div class="sec-title">
               <h2>Console</h2>
-              <p class="sec-sub">mutations go through the elected leader; replicas serve reads</p>
+              <p class="sec-sub">Writes go through the elected leader. Reads use the selected node.</p>
             </div>
             <div class="action-pills">
               <button class="pill-btn primary" id="quickNewKeyBtn">
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
                 Set key
               </button>
-              <button class="pill-btn danger" id="testFollowerWriteBtn" title="Send a mutation to a replica to see Raft 403 leader redirect">
+              <button class="pill-btn danger" id="testFollowerWriteBtn"  title="Send a mutation to a replica to see Raft 403 leader redirect">
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></svg>
                 Follower write
               </button>
@@ -350,7 +283,7 @@
                       <span class="type-detector font-mono" id="valTypeBadge">auto (string / json)</span>
                     </div>
                     <div class="input-wrapper">
-                      <textarea id="setVal" rows="4" placeholder='{ "cluster": "nexus-01", "active": true }' required></textarea>
+                      <textarea id="setVal" rows="4" placeholder='{ "cluster": "nexus-01", "active": true }'></textarea>
                     </div>
                   </div>
 

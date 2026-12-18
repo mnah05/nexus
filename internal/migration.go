@@ -1,11 +1,14 @@
 package internal
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"unicode/utf8"
 
@@ -27,7 +30,17 @@ func readOffline(path string) (Snapshot[string], []WALEntry, error) {
 	if err != nil {
 		return snap, nil, err
 	}
-	records, err := (&WAL{file: f}).readAllEntries()
+	// Legacy csv.Writer emitted literal CRLF inside quoted values and LF
+	// between records. Protect those CR bytes from csv.Reader normalization.
+	raw, err := io.ReadAll(f)
+	if err != nil {
+		return snap, nil, err
+	}
+	if len(raw) > 0 && raw[len(raw)-1] != '\n' {
+		return snap, nil, errors.New("incomplete legacy WAL")
+	}
+	raw = bytes.ReplaceAll(raw, []byte("\r\n"), []byte("\r\r\n"))
+	records, err := readRecords(bytes.NewReader(raw))
 	return snap, records, err
 }
 
@@ -108,7 +121,12 @@ func UpgradeLegacy(src, dest string, m raft.Membership) error {
 			return fmt.Errorf("invalid applied index %d", e.Idx)
 		}
 		expected := entries[e.Idx-1]
-		if expected.Term != e.Term || string(expected.Op) != string(e.Op) || expected.Key != e.Key || expected.Val != e.Val {
+		// Some pre-membership Raft writers already protected CRLF. The
+		// retained proposal distinguishes that encoding from a literal CR.
+		if !e.matches(expected) {
+			e.Val = strings.ReplaceAll(e.Val, "\r\r\n", "\r\n")
+		}
+		if !e.matches(expected) {
 			return fmt.Errorf("KV WAL conflict at %d", e.Idx)
 		}
 		snap.LastIdx = max(snap.LastIdx, e.Idx)

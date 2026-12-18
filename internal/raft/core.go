@@ -158,12 +158,14 @@ type Node struct {
 	commitIndex, applied uint64
 
 	// A leader owns one replication worker per peer for its term.
-	progress  map[string]*progress
-	changed   chan struct{}
-	applyWake chan struct{}
-	ctx       context.Context
-	cancel    context.CancelFunc
-	wg        sync.WaitGroup
+	progress   map[string]*progress
+	changed    chan struct{}
+	applyWake  chan struct{}
+	commitWake chan struct{}
+	proposals  chan proposal
+	ctx        context.Context
+	cancel     context.CancelFunc
+	wg         sync.WaitGroup
 }
 
 type progress struct {

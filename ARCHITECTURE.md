@@ -17,8 +17,8 @@ Nexus is a distributed, persistent key-value store backed by Raft consensus, a w
 - **Write (`POST /set`, `POST /del`)**:
   1. `internal/http.go` (`handleMutation`) decodes and validates `key`/`val`.
   2. `raft.Node.ReplicateEntry` submits a proposal to `proposalLoop` on the leader.
-  3. `replicator` workers send `AppendEntries` RPCs over `HTTPTransport` to `/raft/append-entries` on peers.
-  4. Once a majority acknowledges, `commitLoop` advances `commitIndex` and persists `HardState`.
+  3. `replicator` workers send `AppendEntries` RPCs over HTTP to `/raft/append-entries` on peers.
+  4. Once a majority acknowledges, `advanceCommitLocked` persists `HardState` before publishing the new `commitIndex`.
   5. `applyLoop` calls `KV.ApplyRaft`, which appends and fsyncs the KV `WAL` before updating the in-memory `Store`.
   6. `waitApplied` unblocks the HTTP handler, which returns `200 OK` with `idx`.
 - **Read (`GET /get`, `GET /list`)**:
@@ -30,6 +30,6 @@ Nexus is a distributed, persistent key-value store backed by Raft consensus, a w
 
 - **Add or change an HTTP endpoint**: `internal/http.go`
 - **Change KV durability, WAL format, or snapshotting**: `internal/kv.go`, `internal/wal.go`, `internal/snapshot.go`
-- **Change Raft election, replication, or commit rules**: `internal/raft/methods.go`, `internal/raft/replication.go`, `internal/raft/persistence.go`
+- **Change Raft election, replication, or commit rules**: `internal/raft/election.go`, `internal/raft/replication.go`, `internal/raft/persistence.go`
 - **Change Raft on-disk format or peer HTTP RPCs**: `internal/raft/storage.go`, `internal/raft/transport.go`
 - **Change CLI flags, env vars, or startup checks**: `main.go`, `internal/raft/membership.go`

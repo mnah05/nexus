@@ -1,3 +1,6 @@
+# Three-voter Raft cluster example.
+# For a one-voter deployment, run a single service with PORT=8080, NODE_ID=node1:8080, and empty PEERS.
+# For a five-voter deployment, add node4 (:8004) and node5 (:8005) and list all 4 other peers in each node's PEERS.
 services:
   node1:
     build:
@@ -6,7 +9,7 @@ services:
     container_name: nexus-node1
     restart: unless-stopped
     ports:
-      - "8001:8001"
+      - "127.0.0.1:8001:8001"
     environment:
       - PORT=8001
       - NODE_ID=node1:8001
@@ -16,7 +19,7 @@ services:
     networks:
       - nexus-net
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8001/healthz"]
+      test: ["CMD", "curl", "-f", "http://node1:8001/healthz"]
       interval: 5s
       timeout: 2s
       retries: 3
@@ -28,7 +31,7 @@ services:
     container_name: nexus-node2
     restart: unless-stopped
     ports:
-      - "8002:8002"
+      - "127.0.0.1:8002:8002"
     environment:
       - PORT=8002
       - NODE_ID=node2:8002
@@ -38,7 +41,7 @@ services:
     networks:
       - nexus-net
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8002/healthz"]
+      test: ["CMD", "curl", "-f", "http://node2:8002/healthz"]
       interval: 5s
       timeout: 2s
       retries: 3
@@ -50,7 +53,7 @@ services:
     container_name: nexus-node3
     restart: unless-stopped
     ports:
-      - "8003:8003"
+      - "127.0.0.1:8003:8003"
     environment:
       - PORT=8003
       - NODE_ID=node3:8003
@@ -60,7 +63,7 @@ services:
     networks:
       - nexus-net
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8003/healthz"]
+      test: ["CMD", "curl", "-f", "http://node3:8003/healthz"]
       interval: 5s
       timeout: 2s
       retries: 3

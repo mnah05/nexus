@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -27,13 +28,17 @@ func main() {
 		os.Exit(1)
 	}
 	demo := os.Getenv("NEXUS_DEMO") == "1"
-	addr := ":" + port
+	// Use the advertised interface, keeping local deployments on loopback.
+	host, _, _ := net.SplitHostPort(membership.ID)
+	if host == "localhost" {
+		host = "127.0.0.1"
+	}
+	addr := net.JoinHostPort(host, port)
 	if demo {
 		if !demoConfig(membership, port, walPath) {
 			slog.Error("invalid local demo configuration")
 			os.Exit(1)
 		}
-		addr = "127.0.0.1:" + port
 	}
 	if err := checkFiles(walPath); err != nil {
 		slog.Error("data preflight", "error", err)

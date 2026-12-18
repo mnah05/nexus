@@ -6,8 +6,11 @@ package internal
 import (
 	"fmt"
 	"log/slog"
+	"maps"
 	"sync"
 	"time"
+
+	"mnah/nexus/internal/raft"
 )
 
 // DefaultSnapshotInterval is how often the periodic snapshot runs (5 min).
@@ -134,7 +137,7 @@ func (kv *KV) ApplyRaft(op string, idx, term uint64, key, val string) error {
 }
 
 // LastIdx returns the highest WAL index applied to the KV store.
-func (kv *KV) LastIdx() uint64  { kv.mu.Lock(); defer kv.mu.Unlock(); return kv.lastIdx }
+func (kv *KV) LastIdx() uint64 { kv.mu.Lock(); defer kv.mu.Unlock(); return kv.lastIdx }
 
 // LastTerm returns the Raft term of the last entry applied to the KV store.
 func (kv *KV) LastTerm() uint64 { kv.mu.Lock(); defer kv.mu.Unlock(); return kv.lastTerm }
@@ -288,4 +291,31 @@ func (kv *KV) startSnapshooterLocked() {
 			}
 		}
 	}()
+}
+
+// ValidateHistory runs before serving. Later commands can mask an earlier
+// corrupt value, so compare each retained record as well as the snapshot.
+func (kv *KV) ValidateHistory(prefix []raft.WALEntry) error {
+	snap, err := LoadSnapshot[string](kv.snapPath)
+	if err != nil {
+		return err
+	}
+	if snap.LastIdx > uint64(len(prefix)) || (snap.LastIdx > 0 && prefix[snap.LastIdx-1].Term != snap.LastTerm) ||
+		!maps.Equal(raft.StateAt(prefix[:snap.LastIdx]), snap.Entries) {
+		return fmt.Errorf("kv: snapshot at (%d,%d) conflicts with Raft", snap.LastIdx, snap.LastTerm)
+	}
+	records, err := kv.wal.ReadAll()
+	if err != nil {
+		return err
+	}
+	for _, e := range records {
+		if e.Idx > uint64(len(prefix)) || !e.matches(prefix[e.Idx-1]) {
+			return fmt.Errorf("kv: WAL record at (%d,%d) conflicts with Raft", e.Idx, e.Term)
+		}
+	}
+	return nil
+}
+
+func (e WALEntry) matches(r raft.WALEntry) bool {
+	return e.Idx == r.Idx && e.Term == r.Term && string(e.Op) == string(r.Op) && e.Key == r.Key && e.Val == r.Val
 }

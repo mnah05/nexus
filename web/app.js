@@ -1,14 +1,43 @@
 // Nexus KV & Raft Cluster Client Engine v2
-(function() {
+(async function() {
   'use strict';
 
   // State
   let targetBaseUrl = window.location.origin;
-  if (!targetBaseUrl || targetBaseUrl === 'null' || targetBaseUrl.includes('file:')) {
-    targetBaseUrl = 'http://localhost:8001';
+  // Only the local Makefile demo advertises cross-port controls.
+  let demoPorts = [];
+  try {
+    const response = await fetchWithTimeout('/admin/demo', {}, 1200);
+    if (response.ok) demoPorts = await response.json();
+  } catch {}
+  const demo = demoPorts.length > 0;
+  const clusterPorts = demo ? demoPorts : ['current'];
+  const grid = document.querySelector('.node-cards-grid');
+  const template = document.getElementById('nodeTemplate');
+  const subtitle = document.querySelector('#sec-cluster .sec-sub');
+  if (!demo) {
+    grid.style.gridTemplateColumns = 'minmax(0, 1fr)';
+    document.getElementById('testFollowerWriteBtn').removeAttribute('title');
+    document.getElementById('testFollowerWriteBtn').classList.add('hidden');
   }
-  
-  const clusterPorts = ['8001', '8002', '8003'];
+  for (const port of clusterPorts) {
+    const card = template.content.firstElementChild.cloneNode(true);
+    card.id += port;
+    card.querySelectorAll('[id]').forEach(el => el.id += port);
+    card.dataset.port = port;
+    card.querySelector('.port-tag').textContent = demo ? ':' + port : '';
+    if (demo) {
+      card.querySelectorAll('button').forEach(btn => btn.dataset.port = port);
+      const btn = document.createElement('button');
+      btn.className = 'segment-btn';
+      btn.dataset.node = port;
+      btn.textContent = port;
+      document.getElementById('customTargetBtn').before(btn);
+    } else {
+      card.querySelector('.node-actions').remove();
+    }
+    grid.appendChild(card);
+  }
   let currentKeysMap = {};
   let lastLeaderPort = null;
 
@@ -233,7 +262,7 @@
   // Clicking directly on node card selects it!
   clusterPorts.forEach(port => {
     const card = document.getElementById(`cardNode${port}`);
-    if (card) {
+    if (demo && card) {
       card.addEventListener('click', () => {
         setTargetNode(`http://localhost:${port}`);
       });
@@ -260,6 +289,7 @@
       } catch (err) {
         logEvent('error', `Node :${port} ${label} failed: ${err.message}`);
         notify('error', `Node :${port} ${label} failed`, err.message);
+        } finally {
         button.disabled = false;
       }
     });
@@ -329,9 +359,10 @@
   // Poll cluster nodes status
   async function pollClusterNodes() {
     let onlineCount = 0;
+    let writable = false;
     for (const port of clusterPorts) {
       const start = performance.now();
-      const nodeUrl = `http://localhost:${port}`;
+      const nodeUrl = demo ? `http://localhost:${port}` : targetBaseUrl;
       const card = document.getElementById(`cardNode${port}`);
       const badge = document.getElementById(`badge${port}`);
       const termEl = document.getElementById(`term${port}`);
@@ -346,6 +377,11 @@
           onlineCount++;
           const data = await res.json();
           const role = data.role || 'Follower';
+          writable ||= data.writable;
+          const voters = [data.id, ...(data.peers || [])].sort();
+          card.querySelector('.name').textContent = demo ? 'Demo voter' : data.id;
+          subtitle.textContent = (demo ? 'Local demo controls · ' : '') +
+            'Quorum ' + (Math.floor(voters.length / 2) + 1) + '/' + voters.length + ' · ' + voters.join(', ');
 
           card.className = `mesh-card ${role.toLowerCase()}`;
           if (port === detectActivePort()) {
@@ -356,11 +392,7 @@
           badge.className = `role-pill ${role.toLowerCase()}`;
           termEl.textContent = data.term != null ? data.term : '-';
 
-          let displayLeader = data.leader || 'None';
-          if (displayLeader.includes('8001')) displayLeader = 'node-01 (:8001)';
-          else if (displayLeader.includes('8002')) displayLeader = 'node-02 (:8002)';
-          else if (displayLeader.includes('8003')) displayLeader = 'node-03 (:8003)';
-          leaderEl.textContent = displayLeader;
+          leaderEl.textContent = data.leader || 'None';
           pingEl.textContent = `${duration}ms`;
 
           // If role changed to Leader, notify
@@ -378,8 +410,9 @@
       }
     }
 
-    quorumStatusBadge.textContent = `${onlineCount}/3 nodes online`;
-    if (onlineCount >= 2) {
+    quorumStatusBadge.textContent = demo ? onlineCount + '/' + clusterPorts.length + ' online' :
+      (writable ? 'writable' : onlineCount ? 'read only' : 'offline');
+    if (writable) {
       quorumStatusBadge.style.color = '#40d763';
       quorumStatusBadge.style.borderColor = 'rgba(64, 215, 99, 0.45)';
     } else {
@@ -410,11 +443,11 @@
         latencyLabel.style.color = '#40d763';
         livePill.classList.remove('offline');
 
-        statKeys.textContent = m.keys_count != null ? m.keys_count : '0';
-        statWalIdx.textContent = m.wal_next_index != null ? m.wal_next_index : '1';
-        statSets.textContent = (m.total_sets || 0) + (m.total_dels || 0);
-        statGets.textContent = (m.total_gets || 0) + (m.total_lists || 0);
-        keyCountBadge.textContent = `${m.keys_count || 0} keys`;
+        statKeys.textContent = m.kv?.keys_total != null ? m.kv?.keys_total : '0';
+        statWalIdx.textContent = m.kv?.next_wal_idx != null ? m.kv?.next_wal_idx : '1';
+        statSets.textContent = (m.operations_total?.set || 0) + (m.operations_total?.del || 0);
+        statGets.textContent = (m.operations_total?.get || 0) + (m.operations_total?.list || 0);
+        keyCountBadge.textContent = `${m.kv?.keys_total || 0} keys`;
       }
     } catch {
       latencyLabel.textContent = `down :${detectActivePort()}`;
@@ -501,8 +534,8 @@
   setForm.addEventListener('submit', async (e) => {
     e.preventDefault();
     const key = setKeyInput.value.trim();
-    const val = setValInput.value.trim();
-    if (!key || !val) return;
+    const val = setValInput.value;
+    if (!key) return;
 
     logEvent('system', `Dispatching write key="${key}" to ${targetBaseUrl}...`);
     try {
@@ -516,7 +549,7 @@
       const data = await res.json();
 
       if (res.ok) {
-        logEvent('success', `WRITE COMMITTED: key="${key}" -> wal_idx=${data.idx} (${dur}ms). Replicated to followers!`);
+        logEvent('success', `WRITE COMMITTED: key="${key}" -> raft_idx=${data.idx} (${dur}ms). Applied locally.`);
         setKeyInput.value = '';
         setValInput.value = '';
         valTypeBadge.textContent = 'Auto (String / JSON)';
@@ -628,7 +661,7 @@
       });
       const data = await res.json();
       if (res.ok) {
-        logEvent('success', `DELETE COMMITTED: key="${key}" -> wal_idx=${data.idx}. Replicated to followers.`);
+        logEvent('success', `DELETE COMMITTED: key="${key}" -> raft_idx=${data.idx}. Replicated to followers.`);
         refreshAll();
       } else {
         logEvent('error', `Delete Error (${res.status}): ${data.error}`);

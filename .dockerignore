@@ -1,0 +1,11 @@
+# Keep local runtime data and credentials out of the build context.
+**
+!go.mod
+!go.sum
+!main.go
+!demo.go
+!internal/**/*.go
+!web/embed.go
+!web/app.css
+!web/app.js
+!web/index.html

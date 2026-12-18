@@ -18,6 +18,7 @@ func (n *Node) Run() {
 	n.running = true
 	n.lastContact = time.Now()
 	n.wg.Go(n.electionLoop)
+	n.wg.Go(n.proposalLoop)
 }
 
 // electionLoop [FOLLOWER/CANDIDATE] runs for the lifetime of the node, waiting

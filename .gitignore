@@ -38,3 +38,8 @@ wal.log
 *.wal*
 nexus-cluster
 nexus-server
+*.raft
+*.raft.log
+*.raft.tmp-*
+*.snap.tmp-*
+wal.log.tmp-*

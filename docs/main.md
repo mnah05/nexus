@@ -1,31 +1,26 @@
 # `main.go` — Entry Point
 
-Configures storage and networking, and handles local demo shutdown and restart requests.
+Configures membership, storage recovery, Raft consensus, HTTP serving, and graceful shutdown.
 
 ## What it does
 
-1. **Resolves the WAL path** — first CLI argument, defaults to `wal.log`.
-   The snapshot file is derived from it (`wal.log.snap`).
-2. **Constructs the KV service** via `internal.NewKV(walPath)`, which opens
-   the WAL, recovers state from snapshot + log, and starts the periodic
-   snapshot goroutine. A failure here is fatal — the server refuses to
-   start with broken persistence.
-3. **Resolves the listen address** — `PORT` env var, defaults to `:8080`.
-4. **Optional Raft cluster mode** — enabled by a node ID or peer list
-   (`NODE_ID`/`PEERS` env, or `<nodeID>` / `<peer1,peer2>` CLI args):
-   - builds a `Config` with `raft.DefaultRaftConfig(nodeID, peers)`,
-   - wraps peer communication in `raft.NewHTTPTransport(cfg.RequestTimeout)`,
-   - constructs the node with `raft.NewNode(context.Background(), nodeID, peers, kv, transport)`,
-   - starts the election loop with `go raftNode.Run()`.
-   `raftNode.Close()` is called on every shutdown/restart path.
-5. **Serves** the chi router from `internal.NewRouter(kv, raftNode)` with
-   `server.ListenAndServe`.
+1. **Resolves configuration once** — CLI overrides (`nexus-server [wal [node-id [peers]]]`) and environment variables (`PORT`, `NODE_ID`, `PEERS`, `NEXUS_MEMBERSHIP`).
+   - `wal` defaults to `wal.log`; `PORT` defaults to `8080`.
+   - For a fresh one-voter deployment with no `PEERS`, `NODE_ID` defaults to `localhost:<PORT>` if omitted. Multi-node deployments require an explicit `NODE_ID`. The listener binds to its host and the configured `PORT`. The default `localhost` host maps to `127.0.0.1`.
+   - Comma-separated `PEERS` are trimmed and validated: empty elements, duplicates, self-references, invalid addresses, and even total voter counts are rejected.
+   - If `NEXUS_MEMBERSHIP` is set, the deployment manifest is loaded and verified against the local `NODE_ID` and `PEERS` before opening storage.
+2. **Preflights data files** — `checkFiles` verifies that KV and Raft files are either all absent (fresh boot) or all present as regular files, refusing orphan snapshots or incomplete KV/Raft sets so legacy standalone files cannot bypass Raft.
+3. **Recovers KV and Raft state** — opens `internal.NewKV(walPath)`, then calls `raft.OpenNode(context.Background(), nodeID, m.Peers, kv, transport, walPath+".raft")` to validate cross-log bounds and `(appliedIdx, appliedTerm)` consistency and replay any committed-but-unapplied entries. Only after `OpenNode` succeeds does it start the periodic snapshot goroutine (`kv.SetTiming`). On any failure, resources are closed and the process exits without serving writes.
+4. **Runs consensus and HTTP** — calls `raftNode.Run()` and serves [NewRouter](http.md) via `net/http`. When `NEXUS_DEMO=1` is set with the local `/tmp/nexus_cluster` demo layout, [demo.go](../demo.go) wraps the router with demo-only `/admin/*` controls on `127.0.0.1`.
+5. **Graceful shutdown** — on `SIGINT` or `SIGTERM`, calls `raftNode.Drain()` to stop accepting new client proposals, shuts down the HTTP server (allowing up to 10 seconds while keeping peer RPCs clean), closes Raft (stopping timers, replication workers, and the dedicated apply loop), and then closes KV.
 
-## Example
+Keep each node's data files, `NODE_ID`, and `PEERS` together across restarts. See [Raft recovery](raft.md#restart-and-recovery).
+
+## Examples
 
 ```sh
-go run .                  # wal.log on :8080
-go run . /data/wal.log    # custom WAL location
-PORT=9090 go run .        # custom port
-PORT=8001 go run . n1.wal localhost:8001 localhost:8002,localhost:8003   # raft cluster node
+go run .                                                                  # one-voter Raft node on :8080 (wal.log)
+go run . /data/wal.log                                                    # custom WAL path
+PORT=9090 go run .                                                        # custom port
+PORT=8001 go run . n1.wal localhost:8001 localhost:8002,localhost:8003    # 3-voter cluster node
 ```
