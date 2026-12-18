@@ -20,9 +20,10 @@ func (n *Node) Run() {
 	n.wg.Go(n.electionLoop)
 }
 
-// electionLoop runs for the lifetime of the node, waiting a randomized timeout
-// between ElectionMinTime and ElectionMaxTime before checking whether to start
-// an election. Randomization prevents followers from campaigning together.
+// electionLoop [FOLLOWER/CANDIDATE] runs for the lifetime of the node, waiting
+// a randomized timeout between ElectionMinTime and ElectionMaxTime before
+// checking whether to start an election. Randomization prevents followers from
+// campaigning together.
 func (n *Node) electionLoop() {
 	for {
 		timeout := n.Config.ElectionMinTime
@@ -38,10 +39,11 @@ func (n *Node) electionLoop() {
 	}
 }
 
-// startElection begins a new term if the node is not already Leader and has
-// not heard from a valid leader within timeout. It votes for itself, persists
-// HardState, fans out RequestVote RPCs, and on quorum transitions to Leader
-// (spawning peer replicators and appending an OpNoop barrier entry).
+// startElection [FOLLOWER -> CANDIDATE -> LEADER] begins a new term if the
+// node is not already Leader and has not heard from a valid leader within
+// timeout. It votes for itself, persists HardState, fans out RequestVote RPCs,
+// and on quorum transitions to Leader (spawning peer replicators and appending
+// an OpNoop barrier entry).
 func (n *Node) startElection(timeout time.Duration) {
 	n.serial.Lock()
 	defer n.serial.Unlock()
@@ -103,10 +105,10 @@ func (n *Node) startElection(timeout time.Duration) {
 	}
 }
 
-// RequestVote handles an incoming RequestVote RPC from a candidate. It steps
-// down on a higher term, verifies the candidate has not been outvoted this
-// term and has a log at least as up-to-date as ours, persists the vote to
-// HardState, and resets the election timer.
+// RequestVote [ALL ROLES -> FOLLOWER] handles an incoming RequestVote RPC from
+// a candidate. It steps down on a higher term, verifies the candidate has not
+// been outvoted this term and has a log at least as up-to-date as ours,
+// persists the vote to HardState, and resets the election timer.
 func (n *Node) RequestVote(ctx context.Context, a RequestArgs) (RequestReply, error) {
 	if !n.membership.accepts(a.CandidateID, a.ClusterID) {
 		return RequestReply{}, errMembership

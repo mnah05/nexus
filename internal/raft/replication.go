@@ -7,9 +7,9 @@ import (
 	"time"
 )
 
-// ReplicateEntry is the client write entry point. It validates the command,
-// appends it to the leader's log via AppendEntries, and blocks until a quorum
-// commits the entry and applyLoop writes it to PersistentStore.
+// ReplicateEntry [LEADER] is the client write entry point. It validates the
+// command, appends it to the leader's log via AppendEntries, and blocks until
+// a quorum commits the entry and applyLoop writes it to PersistentStore.
 func (n *Node) ReplicateEntry(ctx context.Context, e WALEntry) (uint64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
@@ -63,8 +63,8 @@ func (n *Node) ReplicateEntry(ctx context.Context, e WALEntry) (uint64, error) {
 	return entries[0].Idx, nil
 }
 
-// appendLeaderLocked assigns sequential log indices to new entries on the
-// leader, persists them to .log, wakes all peer replicators, and checks if
+// appendLeaderLocked [LEADER] assigns sequential log indices to new entries on
+// the leader, persists them to .log, wakes all peer replicators, and checks if
 // commitIndex can already advance (e.g. in a 1-node cluster).
 func (n *Node) appendLeaderLocked(entries []WALEntry) bool {
 	base := uint64(len(n.logEntries))
@@ -81,8 +81,9 @@ func (n *Node) appendLeaderLocked(entries []WALEntry) bool {
 	return true
 }
 
-// advanceCommitLocked finds the highest log index replicated on a majority of
-// nodes (leader + peers) and commits it if it belongs to the current term.
+// advanceCommitLocked [LEADER] finds the highest log index replicated on a
+// majority of nodes (leader + peers) and commits it if it belongs to the
+// current term.
 func (n *Node) advanceCommitLocked() {
 	matches := []uint64{uint64(len(n.logEntries))}
 	for _, p := range n.progress {

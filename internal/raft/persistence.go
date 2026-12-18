@@ -134,6 +134,8 @@ func (n *Node) saveLocked(commit uint64) error {
 	return n.ctx.Err()
 }
 
+// observeTermLocked [ALL ROLES -> FOLLOWER] steps down to Follower, clears
+// votedFor/leaderID, and persists HardState whenever a higher term is seen.
 func (n *Node) observeTermLocked(term uint64) error {
 	if !n.Ready() {
 		return n.ctx.Err()
@@ -146,6 +148,8 @@ func (n *Node) observeTermLocked(term uint64) error {
 	return n.saveLocked(n.commitIndex)
 }
 
+// appendLocked [LEADER or FOLLOWER] truncates any conflicting suffix from
+// first onward and appends+fsyncs entries to .log, then updates logEntries.
 func (n *Node) appendLocked(entries []WALEntry) error {
 	first := entries[0].Idx
 	if first <= n.commitIndex {
@@ -174,9 +178,9 @@ func (n *Node) appendLocked(entries []WALEntry) error {
 	return nil
 }
 
-// commitLocked advances commitIndex (on either leader or follower) after
-// persisting it to HardState, then wakes applyLoop. A leader also wakes peer
-// replicators so followers learn the new LeaderCommit on the next AppendEntries.
+// commitLocked [LEADER or FOLLOWER] advances commitIndex after persisting it
+// to HardState, then wakes applyLoop. A leader also wakes peer replicators so
+// followers learn the new LeaderCommit on the next AppendEntries.
 func (n *Node) commitLocked(index uint64) error {
 	if index <= n.commitIndex {
 		return nil
@@ -206,8 +210,8 @@ func (n *Node) notifyLocked() {
 	n.changed = make(chan struct{})
 }
 
-// applyLoop runs on both leader and followers to apply newly committed entries
-// to the KV store (and its WAL) in log order.
+// applyLoop [ALL ROLES] runs on both leader and followers to apply newly
+// committed entries to the KV store (and its WAL) in log order.
 func (n *Node) applyLoop() {
 	for {
 		select {
@@ -232,6 +236,8 @@ func (n *Node) applyLoop() {
 	}
 }
 
+// waitApplied [LEADER or startup replay] blocks until index is applied to the
+// KV store (or leadership is lost when term != 0).
 // A zero term is reserved for startup replay, which does not need leadership.
 func (n *Node) waitApplied(ctx context.Context, index, term uint64) error {
 	for {
