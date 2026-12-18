@@ -389,3 +389,31 @@ func TestClientDisconnectDuringApply(t *testing.T) {
 	unblock()
 	c.converge(2, map[string]string{"x": "pending"})
 }
+
+// TestThreeNodeFailover exercises the public write path on both sides of a leader stop.
+func TestThreeNodeFailover(t *testing.T) {
+	c := newCluster(t, 3)
+	for _, m := range c.members {
+		m.node.Run()
+	}
+	first := c.leader()
+	firstTerm := first.node.Term()
+	index := writeCommand(t, first, "set", "1", "2")
+	c.converge(index, map[string]string{"1": "2"})
+
+	first.stop(t)
+	second := c.leader()
+	if second == first || second.node.Term() <= firstTerm {
+		t.Fatalf("expected a replacement leader in a higher term, got %+v", second.node.Status())
+	}
+	next := writeCommand(t, second, "set", "3", "4")
+	if next <= index {
+		t.Fatalf("write index did not advance: %d -> %d", index, next)
+	}
+	want := map[string]string{"1": "2", "3": "4"}
+	c.converge(next, want)
+
+	c.open(first)
+	first.node.Run()
+	c.converge(next, want)
+}
