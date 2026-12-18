@@ -149,7 +149,7 @@ func TestSingleNodeElection(t *testing.T) {
 	n := openTest(t, filepath.Join(t.TempDir(), "raft"), s, nil)
 	start(t, n)
 	for i, e := range []Entry{{Op: OpSet, Key: "k", Val: "v"}, {Op: OpDel, Key: "k"}} {
-		idx, err := n.ReplicateEntry(t.Context(), e)
+		idx, err := n.Submit(t.Context(), e)
 		if err != nil || idx != uint64(i+2) {
 			t.Fatal(idx, err)
 		}
@@ -158,7 +158,7 @@ func TestSingleNodeElection(t *testing.T) {
 	if !slices.Equal(s.entries, []Entry{{Idx: 1, Term: 1, Op: OpNoop}, {Idx: 2, Term: 1, Op: OpSet, Key: "k", Val: "v"}, {Idx: 3, Term: 1, Op: OpDel, Key: "k"}}) {
 		t.Fatal(s.entries)
 	}
-	if _, err := n.ReplicateEntry(t.Context(), Entry{Op: OpDel, Key: "k"}); err == nil {
+	if _, err := n.Submit(t.Context(), Entry{Op: OpDel, Key: "k"}); err == nil {
 		t.Fatal("closed node accepted proposals")
 	}
 }
@@ -193,7 +193,7 @@ func TestCloseDrainsRaftRPCs(t *testing.T) {
 			n.startElection(0)
 			if kind == "proposal" {
 				await(t, func() bool { return n.Status().Writable })
-				go n.ReplicateEntry(t.Context(), Entry{Op: OpSet, Key: "x"})
+				go n.Submit(t.Context(), Entry{Op: OpSet, Key: "x"})
 			}
 			await(t, func() bool { return inflight.Load() == 2 })
 			done := make(chan struct{})
@@ -254,7 +254,7 @@ func TestPendingProposalSurvivesLostQuorum(t *testing.T) {
 	ids := []string{"a:1", "b:2", "c:3", "d:4"}
 	n := openTest(t, path, s, tr, ids...)
 	start(t, n)
-	if _, err := n.ReplicateEntry(t.Context(), Entry{Op: OpSet, Key: "pending"}); !errors.Is(err, ErrNoQuorum) {
+	if _, err := n.Submit(t.Context(), Entry{Op: OpSet, Key: "pending"}); !errors.Is(err, ErrNoQuorum) {
 		t.Fatal(err)
 	}
 	n.Close()

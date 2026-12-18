@@ -37,7 +37,7 @@ func TestCancelDuringCommitSync(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	result := make(chan error, 1)
-	go func() { _, err := n.ReplicateEntry(ctx, Entry{Op: OpSet, Key: "k"}); result <- err }()
+	go func() { _, err := n.Submit(ctx, Entry{Op: OpSet, Key: "k"}); result <- err }()
 	select {
 	case <-entered:
 	case <-time.After(time.Second):
@@ -78,7 +78,7 @@ func TestHeartbeatDuringCommitSync(t *testing.T) {
 	}
 	start(t, n)
 	done := make(chan error, 1)
-	go func() { _, err := n.ReplicateEntry(t.Context(), Entry{Op: OpSet, Key: "key"}); done <- err }()
+	go func() { _, err := n.Submit(t.Context(), Entry{Op: OpSet, Key: "key"}); done <- err }()
 	select {
 	case <-entered:
 	case <-time.After(time.Second):
@@ -121,7 +121,7 @@ func TestRepairAdvancesPerBatch(t *testing.T) {
 	n := openTest(t, filepath.Join(t.TempDir(), "raft"), &recordingStore{}, tr, peers...)
 	start(t, n)
 	for range 3 {
-		if _, err := n.ReplicateEntry(t.Context(), Entry{Op: OpSet, Key: "x", Val: strings.Repeat("a", 1<<20)}); err != nil {
+		if _, err := n.Submit(t.Context(), Entry{Op: OpSet, Key: "x", Val: strings.Repeat("a", 1<<20)}); err != nil {
 			t.Fatal(err)
 		}
 	}

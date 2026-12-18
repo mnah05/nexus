@@ -160,11 +160,11 @@ type Node struct {
 	// A leader owns one replication worker per peer for its term.
 	nextIndex, matchIndex []uint64
 	contact               []time.Time
-	wake                  []chan struct{}
+	sending               []bool
 	changed               chan struct{}
 	applyWake             chan struct{}
 	commitWake            chan struct{}
-	proposals             chan proposal
+	waiters               map[uint64]chan uint64
 	ctx                   context.Context
 	cancel                context.CancelFunc
 	wg                    sync.WaitGroup

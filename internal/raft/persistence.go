@@ -63,7 +63,7 @@ func OpenNode(ctx context.Context, id string, peers []string, kv PersistentStore
 		Config: DefaultConfig(id, m.Peers), membership: m, store: kv, transport: tr, storage: disk,
 		currentTerm: h.CurrentTerm, votedFor: h.VotedFor, commitIndex: h.CommitIndex, lastApplied: applied, log: append([]Entry{{}}, entries...),
 		ctx: ctx, cancel: cancel, changed: make(chan struct{}), applyWake: make(chan struct{}, 1),
-		commitWake: make(chan struct{}, 1), proposals: make(chan proposal),
+		commitWake: make(chan struct{}, 1), waiters: make(map[uint64]chan uint64),
 	}
 	n.wg.Go(n.applyLoop)
 	signal(n.applyWake)
@@ -183,11 +183,6 @@ func (n *Node) persist(commit uint64, entries ...Entry) error {
 		n.commitIndex = commit
 		signal(n.applyWake)
 	}
-	if n.role == Leader {
-		for _, wake := range n.wake {
-			signal(wake)
-		}
-	}
 	return nil
 }
 
@@ -199,6 +194,15 @@ func signal(ch chan struct{}) {
 }
 
 func (n *Node) notifyLocked() {
+	if n.role != Leader {
+		for idx, done := range n.waiters {
+			done <- 0
+			delete(n.waiters, idx)
+		}
+	} else if done := n.waiters[n.lastApplied]; done != nil {
+		done <- n.lastApplied
+		delete(n.waiters, n.lastApplied)
+	}
 	close(n.changed)
 	n.changed = make(chan struct{})
 }

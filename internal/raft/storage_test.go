@@ -94,7 +94,7 @@ func TestCommitBeforeApplyRecovery(t *testing.T) {
 				return nil
 			}
 			start(t, n)
-			if _, err := n.ReplicateEntry(t.Context(), Entry{Op: OpSet, Key: "k", Val: "v"}); err == nil || n.Ready() {
+			if _, err := n.Submit(t.Context(), Entry{Op: OpSet, Key: "k", Val: "v"}); err == nil || n.Ready() {
 				t.Fatal("failure acknowledged")
 			}
 			n.Close()
@@ -172,7 +172,7 @@ func TestHigherTermHeartbeatPersists(t *testing.T) {
 	n := openTest(t, path, &recordingStore{}, tr, peers...)
 	n.Config.RequestTimeout = 5 * time.Second
 	start(t, n)
-	if _, err := n.ReplicateEntry(t.Context(), Entry{Op: OpSet, Key: "k"}); err != nil {
+	if _, err := n.Submit(t.Context(), Entry{Op: OpSet, Key: "k"}); err != nil {
 		t.Fatal(err)
 	}
 	close(release)

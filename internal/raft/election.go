@@ -18,7 +18,7 @@ func (n *Node) Run() {
 	n.running = true
 	n.lastContact = time.Now()
 	n.wg.Go(n.electionLoop)
-	n.wg.Go(n.proposalLoop)
+	n.wg.Go(n.advanceCommit)
 }
 
 // electionLoop [FOLLOWER/CANDIDATE] runs for the lifetime of the node, waiting
@@ -69,15 +69,33 @@ func (n *Node) startElection(timeout time.Duration) {
 		size := len(n.membership.Peers)
 		n.nextIndex, n.matchIndex = make([]uint64, size), make([]uint64, size)
 		n.contact = make([]time.Time, size)
-		n.wake = make([]chan struct{}, size)
-		term := n.currentTerm
-		for i := range n.membership.Peers {
-			wake := make(chan struct{}, 1)
-			n.wake[i] = wake
+		n.sending = make([]bool, size)
+		for i := range n.nextIndex {
 			n.nextIndex[i] = n.lastIndex() + 1
-			n.wg.Go(func() { n.replicator(i, term, wake) })
 		}
-		n.appendLeaderLocked([]Entry{{Op: OpNoop, Term: term}})
+		if n.persist(n.commitIndex, Entry{Idx: n.lastIndex() + 1, Term: n.currentTerm, Op: OpNoop}) != nil {
+			return
+		}
+		n.replicate()
+		term := n.currentTerm
+		n.wg.Go(func() {
+			tick := time.NewTicker(n.Config.HeartbeatInterval)
+			defer tick.Stop()
+			for {
+				select {
+				case <-n.ctx.Done():
+					return
+				case <-tick.C:
+				}
+				n.mu.Lock()
+				if n.role != Leader || n.currentTerm != term || !n.Ready() {
+					n.mu.Unlock()
+					return
+				}
+				n.replicate()
+				n.mu.Unlock()
+			}
+		})
 	}
 
 	votes := map[string]bool{n.membership.ID: true}

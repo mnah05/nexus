@@ -203,7 +203,7 @@ func TestKVAndWALInterruptionRecovery(t *testing.T) {
 			} else {
 				kv.beforeMutation = func() error { return failure }
 			}
-			if _, err := n.ReplicateEntry(t.Context(), raft.Entry{Op: raft.OpSet, Key: "x", Val: "v"}); err == nil {
+			if _, err := n.Submit(t.Context(), raft.Entry{Op: raft.OpSet, Key: "x", Val: "v"}); err == nil {
 				t.Fatal("expected replication error on apply failure")
 			}
 			n.Close()

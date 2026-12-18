@@ -361,7 +361,7 @@ func handleMutation(raftNode *raft.Node, op raft.OpType) http.HandlerFunc {
 		} else {
 			GlobalMetrics.IncDel()
 		}
-		idx, err := raftNode.ReplicateEntry(r.Context(), e)
+		idx, err := raftNode.Submit(r.Context(), e)
 		if r.Context().Err() != nil {
 			return
 		}
