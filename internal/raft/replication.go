@@ -21,12 +21,12 @@ func (n *Node) Submit(ctx context.Context, e Entry) (uint64, error) {
 		n.mu.Unlock()
 		return 0, ErrNotLeader
 	}
-	e.Term, e.Idx = n.currentTerm, 0
 	if e.Op == OpNoop || !e.validCommand() {
 		n.mu.Unlock()
 		return 0, errors.New("raft: invalid client command")
 	}
-	wait, cancel := context.WithTimeout(ctx, max(time.Second, 10*n.RequestTimeout))
+	e.Term = n.currentTerm
+	wait, cancel := context.WithTimeoutCause(ctx, max(time.Second, 10*n.RequestTimeout), ErrNoQuorum)
 	defer cancel()
 	done := make(chan uint64, 1)
 	// Once persistence begins, cancellation can abandon only the waiter.
@@ -39,7 +39,7 @@ func (n *Node) Submit(ctx context.Context, e Entry) (uint64, error) {
 			return
 		}
 		if n.role != Leader || n.currentTerm != e.Term || n.draining {
-			done <- 0
+			close(done)
 			return
 		}
 		e.Idx = n.lastIndex() + 1
@@ -53,8 +53,8 @@ func (n *Node) Submit(ctx context.Context, e Entry) (uint64, error) {
 	})
 	n.mu.Unlock()
 	select {
-	case idx := <-done:
-		if idx == 0 {
+	case idx, applied := <-done:
+		if !applied {
 			return 0, ErrNotLeader
 		}
 		return idx, nil
@@ -66,15 +66,13 @@ func (n *Node) Submit(ctx context.Context, e Entry) (uint64, error) {
 			delete(n.waiters, e.Idx)
 		}
 		n.mu.Unlock()
-		if err := ctx.Err(); err != nil {
-			return 0, err
-		}
-		return 0, ErrNoQuorum
+		return 0, context.Cause(wait)
 	}
 }
 
 // advanceCommit syncs the highest current-term majority index off the heartbeat path.
 func (n *Node) advanceCommit() {
+	matches := make([]uint64, len(n.membership.Voters))
 	for {
 		select {
 		case <-n.ctx.Done():
@@ -84,7 +82,8 @@ func (n *Node) advanceCommit() {
 		n.serial.Lock()
 		n.mu.Lock()
 		if n.Ready() && n.role == Leader {
-			matches := append([]uint64{n.lastIndex()}, n.matchIndex...)
+			matches[0] = n.lastIndex()
+			copy(matches[1:], n.matchIndex)
 			slices.Sort(matches)
 			idx := matches[len(matches)-n.membership.quorum()]
 			if idx > n.commitIndex && n.log[idx].Term == n.currentTerm && n.persist(idx) == nil {
@@ -98,20 +97,18 @@ func (n *Node) advanceCommit() {
 
 // replicate starts one bounded append or heartbeat per idle peer while mu protects the snapshot.
 func (n *Node) replicate() {
-	if len(n.membership.Peers) == 0 {
-		if n.lastIndex() > n.commitIndex {
-			signal(n.commitWake)
-		}
+	if len(n.membership.Peers) == 0 && n.lastIndex() > n.commitIndex {
+		signal(n.commitWake)
 		return
 	}
-	for i, peer := range n.membership.Peers {
-		if n.sending[i] {
-			continue
-		}
+	// A retry or another batch belongs to the same peer, independent of other RPCs.
+	var send func(int)
+	send = func(i int) {
+		peer := n.membership.Peers[i]
 		n.sending[i] = true
 		prev := n.nextIndex[i] - 1
-		batch := n.log[prev+1 : min(prev+32, n.lastIndex())+1]
-		entries := slices.Clone(batch[:batchSize(batch)])
+		suffix := n.log[prev+1:]
+		entries := slices.Clone(suffix[:batchSize(suffix)])
 		a := AppendArgs{
 			Term: n.currentTerm, ClusterID: n.membership.ClusterID, LeaderID: n.membership.ID,
 			PrevLogIndex: prev, PrevLogTerm: n.log[prev].Term, Entries: entries, LeaderCommit: n.commitIndex,
@@ -147,7 +144,7 @@ func (n *Node) replicate() {
 				}
 				if next > n.matchIndex[i] {
 					n.nextIndex[i] = next
-					n.replicate()
+					send(i)
 				}
 				return
 			}
@@ -160,9 +157,14 @@ func (n *Node) replicate() {
 				}
 			}
 			if end < n.lastIndex() || a.LeaderCommit < n.commitIndex {
-				n.replicate()
+				send(i)
 			}
 		})
+	}
+	for i := range n.sending {
+		if !n.sending[i] {
+			send(i)
+		}
 	}
 }
 

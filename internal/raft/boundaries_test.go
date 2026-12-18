@@ -179,6 +179,109 @@ func TestRepairAdvancesPerBatch(t *testing.T) {
 	await(t, func() bool { return last.Load() == 4 })
 }
 
+func TestRepairRetriesOnlyLaggingPeer(t *testing.T) {
+	var healthyCalls atomic.Int32
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	tr := fakeRPC{append: func(ctx context.Context, id string, a AppendArgs) (AppendReply, error) {
+		r := ack(id, a)
+		if id == peers[1] {
+			healthyCalls.Add(1)
+		} else if a.PrevLogIndex == 1 {
+			select {
+			case <-ctx.Done():
+				return AppendReply{}, ctx.Err()
+			case <-release:
+			}
+			r.Success, r.ConflictIndex = false, 1
+		}
+		return r, nil
+	}}
+	n := openTest(t, filepath.Join(t.TempDir(), "raft"), &recordingStore{}, tr, peers...)
+	n.HeartbeatInterval, n.RequestTimeout = time.Hour, 5*time.Second
+	a := AppendArgs{ClusterID: n.membership.ClusterID, LeaderID: peers[1], Term: 1,
+		Entries: []Entry{{Idx: 1, Term: 1, Op: OpSet, Key: "k", Val: "old"}}}
+	if r, err := n.AppendEntries(t.Context(), a); err != nil || !r.Success {
+		t.Fatal(r, err)
+	}
+	start(t, n)
+	// Let the first majority finish, then reject the slow peer's prefix.
+	await(t, func() bool {
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		return !n.sending[1]
+	})
+	before := healthyCalls.Load()
+	unblock()
+	await(t, func() bool {
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		return n.matchIndex[0] == 2 && !n.sending[1]
+	})
+	if extra := healthyCalls.Load() - before; extra != 0 {
+		t.Fatalf("repair sent %d redundant RPCs to the current peer", extra)
+	}
+}
+
+// An old-term majority is insufficient until the election no-op reaches a majority.
+func TestCurrentTermRequiredForCommit(t *testing.T) {
+	// Fill a transport batch so peers can acknowledge the old prefix separately.
+	prefix := make([]Entry, 128)
+	for i := range prefix {
+		prefix[i] = Entry{Idx: uint64(i + 1), Term: 1, Op: OpSet, Key: "k", Val: "prior"}
+	}
+	var mu sync.Mutex
+	stored := make(map[string]uint64)
+	var withheld atomic.Int32
+	var allowNoop atomic.Bool
+	tr := fakeRPC{append: func(_ context.Context, id string, a AppendArgs) (AppendReply, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		r := ack(id, a)
+		if a.PrevLogIndex > stored[id] {
+			r.Success, r.ConflictIndex = false, stored[id]+1
+			return r, nil
+		}
+		for _, e := range a.Entries {
+			if e.Term == a.Term && !allowNoop.Load() {
+				withheld.Add(1)
+				return AppendReply{}, context.DeadlineExceeded
+			}
+			stored[id] = e.Idx
+		}
+		return r, nil
+	}}
+	s := &recordingStore{}
+	n := openTest(t, filepath.Join(t.TempDir(), "raft"), s, tr, peers...)
+	a := AppendArgs{ClusterID: n.membership.ClusterID, LeaderID: peers[0], Term: 1, Entries: prefix}
+	if r, err := n.AppendEntries(t.Context(), a); err != nil || !r.Success {
+		t.Fatal(r, err)
+	}
+	n.storage.beforeSync = func(h HardState) error {
+		if h.CommitIndex > 0 && h.CommitIndex <= uint64(len(prefix)) {
+			t.Errorf("committed prior-term prefix directly at %d", h.CommitIndex)
+		}
+		return nil
+	}
+	n.Run()
+	campaign(n)
+	await(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return stored[peers[0]] == 128 && stored[peers[1]] == 128 && withheld.Load() >= 4
+	})
+	if st := n.Status(); st.LastIndex != 129 || st.CommitIndex != 0 || s.LastIdx() != 0 {
+		t.Fatal("old entries became visible without a current-term majority", st)
+	}
+	allowNoop.Store(true)
+	await(t, func() bool { return n.Status().Writable })
+	n.Close()
+	if s.List()["k"] != "prior" || s.LastIdx() != 129 || s.entries[128] != (Entry{Term: 2, Idx: 129, Op: OpNoop}) {
+		t.Fatal("new leader did not commit the prefix with its no-op", n.Status())
+	}
+}
+
 func TestReceiverChecksWholeBatchBeforeReplacement(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "raft")
 	n := openTest(t, path, &recordingStore{}, fakeRPC{}, peers...)
