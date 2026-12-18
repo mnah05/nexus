@@ -15,13 +15,13 @@ func TestPersistentVoteAndTerm(t *testing.T) {
 	const high = 1<<63 + 42
 	n := openTest(t, path, &recordingStore{}, fakeRPC{}, peers...)
 	vote := RequestArgs{Term: high, CandidateID: "a:1", ClusterID: n.membership.ClusterID}
-	if r, err := n.HandleRequestVote(t.Context(), vote); err != nil || !r.VoteGranted {
+	if r, err := n.RequestVote(t.Context(), vote); err != nil || !r.VoteGranted {
 		t.Fatal(r, err)
 	}
 	n.Close()
 	n = openTest(t, path, &recordingStore{}, fakeRPC{}, peers...)
 	vote.CandidateID = "b:2"
-	if r, err := n.HandleRequestVote(t.Context(), vote); err != nil || r.VoteGranted || r.Term != high {
+	if r, err := n.RequestVote(t.Context(), vote); err != nil || r.VoteGranted || r.Term != high {
 		t.Fatal(r, err)
 	}
 	start(t, n)
@@ -31,7 +31,7 @@ func TestPersistentVoteAndTerm(t *testing.T) {
 		t.Fatal(n.Status())
 	}
 	vote.Term = high + 2
-	if r, err := n.HandleRequestVote(t.Context(), vote); err != nil || r.VoteGranted {
+	if r, err := n.RequestVote(t.Context(), vote); err != nil || r.VoteGranted {
 		t.Fatal("granted stale candidate", r, err)
 	}
 }
@@ -43,7 +43,7 @@ func TestPersistentSuffixAndHeartbeat(t *testing.T) {
 	send := func(a AppendArgs, want bool) {
 		t.Helper()
 		a.ClusterID, a.LeaderID = n.membership.ClusterID, "a:1"
-		r, err := n.HandleAppendEntries(t.Context(), a)
+		r, err := n.AppendEntries(t.Context(), a)
 		if err != nil || r.Success != want {
 			t.Fatal(r, err)
 		}
@@ -145,11 +145,11 @@ func TestFailedDiskWriteStopsVotingAndReplication(t *testing.T) {
 	if err := n.storage.Close(); err != nil {
 		t.Fatal(err)
 	}
-	r, err := n.HandleAppendEntries(t.Context(), AppendArgs{Term: 1, LeaderID: "a:1", ClusterID: n.membership.ClusterID, Entries: []WALEntry{{Idx: 1, Term: 1, Op: OpNoop}}})
+	r, err := n.AppendEntries(t.Context(), AppendArgs{Term: 1, LeaderID: "a:1", ClusterID: n.membership.ClusterID, Entries: []WALEntry{{Idx: 1, Term: 1, Op: OpNoop}}})
 	if err == nil || r.Success || n.Ready() {
 		t.Fatal("acknowledged failed disk write")
 	}
-	if v, err := n.HandleRequestVote(t.Context(), RequestArgs{Term: 2, CandidateID: "a:1", ClusterID: n.membership.ClusterID}); err == nil || v.VoteGranted {
+	if v, err := n.RequestVote(t.Context(), RequestArgs{Term: 2, CandidateID: "a:1", ClusterID: n.membership.ClusterID}); err == nil || v.VoteGranted {
 		t.Fatal("voted after failure")
 	}
 }

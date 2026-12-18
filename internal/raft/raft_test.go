@@ -104,7 +104,7 @@ func openTest(t *testing.T, path string, s *recordingStore, tr NodeTransport, ot
 func start(t *testing.T, n *Node) {
 	t.Helper()
 	n.Run()
-	n.campaign(0)
+	n.startElection(0)
 	await(t, func() bool { return n.Status().Writable })
 }
 
@@ -127,10 +127,10 @@ func TestMembership(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "raft")
 	n := openTest(t, path, &recordingStore{}, fakeRPC{}, peers...)
 	for _, test := range []struct{ id, cluster string }{{"x:8", n.membership.ClusterID}, {"a:1", "different"}, {"n:3", n.membership.ClusterID}} {
-		if _, err := n.HandleRequestVote(t.Context(), RequestArgs{Term: 99, CandidateID: test.id, ClusterID: test.cluster}); err == nil {
+		if _, err := n.RequestVote(t.Context(), RequestArgs{Term: 99, CandidateID: test.id, ClusterID: test.cluster}); err == nil {
 			t.Fatal("invalid vote accepted")
 		}
-		if _, err := n.HandleAppendEntries(t.Context(), AppendArgs{Term: 99, LeaderID: test.id, ClusterID: test.cluster}); err == nil || n.Term() != 0 {
+		if _, err := n.AppendEntries(t.Context(), AppendArgs{Term: 99, LeaderID: test.id, ClusterID: test.cluster}); err == nil || n.Term() != 0 {
 			t.Fatal("invalid append changed term")
 		}
 	}
@@ -190,7 +190,7 @@ func TestCloseDrainsRaftRPCs(t *testing.T) {
 			n := openTest(t, filepath.Join(t.TempDir(), "raft"), &recordingStore{}, tr, peers...)
 			n.Config.RequestTimeout = time.Minute
 			n.Run()
-			n.campaign(0)
+			n.startElection(0)
 			if kind == "proposal" {
 				await(t, func() bool { return n.Status().Writable })
 				go n.ReplicateEntry(t.Context(), WALEntry{Op: OpSet, Key: "x"})
@@ -226,7 +226,7 @@ func TestDuplicateAndStaleReplies(t *testing.T) {
 		return r, nil
 	}}
 	n := openTest(t, filepath.Join(t.TempDir(), "raft"), &recordingStore{}, tr, "a:1", "b:2", "c:3", "d:4")
-	n.campaign(0)
+	n.startElection(0)
 	await(t, func() bool { return replies.Load() == 4 })
 	n.Close()
 	if n.Status().LastIndex != 0 {

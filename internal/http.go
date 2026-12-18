@@ -225,7 +225,7 @@ func handleRequestVote(raftNode *raft.Node) http.HandlerFunc {
 			writeError(w, http.StatusBadRequest, "bad json: "+err.Error())
 			return
 		}
-		reply, err := raftNode.HandleRequestVote(r.Context(), args)
+		reply, err := raftNode.RequestVote(r.Context(), args)
 		if err != nil {
 			writeError(w, http.StatusServiceUnavailable, "Raft unavailable")
 			return
@@ -242,7 +242,7 @@ func handleAppendEntries(raftNode *raft.Node) http.HandlerFunc {
 			writeError(w, http.StatusBadRequest, "bad json: "+err.Error())
 			return
 		}
-		reply, err := raftNode.HandleAppendEntries(r.Context(), args)
+		reply, err := raftNode.AppendEntries(r.Context(), args)
 		if err != nil {
 			writeError(w, http.StatusServiceUnavailable, "Raft unavailable")
 			return

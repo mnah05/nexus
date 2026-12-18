@@ -50,7 +50,7 @@ func OpenNode(ctx context.Context, id string, peers []string, kv PersistentStore
 	n := &Node{
 		Config: DefaultConfig(id, m.Peers), membership: m, store: kv, transport: tr, storage: disk,
 		currTerm: h.CurrentTerm, votedFor: h.VotedFor, commitIndex: h.CommitIndex, applied: applied, logEntries: entries,
-		ctx: ctx, cancel: cancel, changed: make(chan struct{}), commitWake: make(chan struct{}, 1), applyWake: make(chan struct{}, 1), proposals: make(chan proposal),
+		ctx: ctx, cancel: cancel, changed: make(chan struct{}), applyWake: make(chan struct{}, 1),
 	}
 	n.wg.Go(n.applyLoop)
 	signal(n.applyWake)
@@ -155,7 +155,9 @@ func (n *Node) commitLocked(index uint64) error {
 	n.commitIndex = index
 	signal(n.applyWake)
 	if n.state == Leader {
-		n.replicateLocked()
+		for _, p := range n.progress {
+			signal(p.wake)
+		}
 	}
 	return nil
 }

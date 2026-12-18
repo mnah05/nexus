@@ -17,19 +17,11 @@ import (
 
 func setupTestServer(t *testing.T) (*KV, http.Handler) {
 	t.Helper()
-	tmpDir := t.TempDir()
-	walPath := filepath.Join(tmpDir, "http_test.wal")
-
-	kv, err := NewKV(walPath)
-	if err != nil {
-		t.Fatalf("failed to create test KV: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = kv.Close()
-	})
-
-	router := NewRouter(kv, nil)
-	return kv, router
+	c := newCluster(t, 1)
+	m := c.members[0]
+	m.node.Run()
+	c.leader()
+	return m.kv, *m.handler.Load()
 }
 
 func TestHTTPConsistentJSONResponses(t *testing.T) {
@@ -58,7 +50,7 @@ func TestHTTPConsistentJSONResponses(t *testing.T) {
 	if err := json.NewDecoder(rec.Body).Decode(&setResp); err != nil {
 		t.Fatalf("failed to decode JSON response: %v", err)
 	}
-	if !setResp.OK || setResp.Idx != 1 || setResp.Key != "greet" || setResp.Val != "hello" {
+	if !setResp.OK || setResp.Idx != 2 || setResp.Key != "greet" || setResp.Val != "hello" {
 		t.Fatalf("unexpected set response: %+v", setResp)
 	}
 
@@ -138,7 +130,7 @@ func TestHTTPConsistentJSONResponses(t *testing.T) {
 	if err := json.NewDecoder(rec.Body).Decode(&delResp); err != nil {
 		t.Fatalf("failed to decode del JSON: %v", err)
 	}
-	if !delResp.OK || delResp.Idx != 2 || delResp.Key != "greet" {
+	if !delResp.OK || delResp.Idx != 3 || delResp.Key != "greet" {
 		t.Fatalf("unexpected del response: %+v", delResp)
 	}
 
@@ -207,12 +199,12 @@ func TestHTTPInputValidation(t *testing.T) {
 			wantErrSub: "key cannot be empty",
 		},
 		{
-			name:       "empty val on /set",
+			name:       "missing val on /set",
 			method:     http.MethodPost,
 			url:        "/set",
-			body:       `{"key":"foo","val":""}`,
+			body:       `{"key":"foo"}`,
 			wantCode:   http.StatusBadRequest,
-			wantErrSub: "val cannot be empty",
+			wantErrSub: "missing required field: val",
 		},
 		{
 			name:       "oversized val on /set",
@@ -314,17 +306,25 @@ func TestRaftHTTPFollowerRejectionAndLeaderAcceptance(t *testing.T) {
 	defer kv.Close()
 
 	// Create a practice Raft node as a follower with a known leader.
-	node := raft.NewNode(context.Background(), "node-2:8002", []string{"node-1:8001"}, kv, nil)
+	node, err := raft.OpenNode(t.Context(), "node-2:8002", []string{"node-1:8001", "node-3:8003"}, kv, raft.NewHTTPTransport(time.Second), walPath+".raft")
+	if err != nil {
+		t.Fatal(err)
+	}
+	node.Run()
+	router := NewRouter(kv, node)
+	rec0 := httptest.NewRecorder()
+	router.ServeHTTP(rec0, httptest.NewRequest("POST", "/del", strings.NewReader(`{"key":"x"}`)))
+	if rec0.Code != 503 {
+		t.Fatal(rec0.Code)
+	}
 	defer node.Close()
 
-	if _, err := node.HandleAppendEntries(context.Background(), raft.AppendArgs{
+	if _, err := node.AppendEntries(context.Background(), raft.AppendArgs{
 		Term:     1,
-		LeaderID: "node-1:8001",
+		LeaderID: "node-1:8001", ClusterID: node.Status().ClusterID,
 	}); err != nil {
 		t.Fatalf("failed to establish follower state: %v", err)
 	}
-
-	router := NewRouter(kv, node)
 
 	// 1. /raft/status
 	req := httptest.NewRequest(http.MethodGet, "/raft/status", nil)
@@ -352,19 +352,7 @@ func TestRaftHTTPFollowerRejectionAndLeaderAcceptance(t *testing.T) {
 		t.Fatalf("unexpected rejection payload: %+v", errResp)
 	}
 
-	// 3. Convert this to a single-node cluster and let it elect itself.
-	node.Config.Peers = nil
-	node.Config.ElectionMinTime = time.Millisecond
-	node.Config.ElectionMaxTime = 2 * time.Millisecond
-	go node.Run()
-	deadline := time.Now().Add(time.Second)
-	for !node.IsLeader() && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
-	if !node.IsLeader() {
-		t.Fatal("node did not become leader")
-	}
-
+	_, router = setupTestServer(t)
 	req = httptest.NewRequest(http.MethodPost, "/set", bytes.NewBufferString(setBody))
 	req.Header.Set("Content-Type", "application/json")
 	rec = httptest.NewRecorder()
@@ -400,5 +388,34 @@ func TestHTTPWebUIServing(t *testing.T) {
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 OK on /static/app.css, got %d", rec.Code)
+	}
+}
+
+func TestDashboardOriginsAndMetricsPrivacy(t *testing.T) {
+	_, router := setupTestServer(t)
+	for _, tc := range []struct {
+		origin string
+		want   int
+	}{
+		{"https://example.org", 403}, {"null", 403}, {"http://localhost:8002", 200}, {"", 200},
+	} {
+		req := httptest.NewRequest("GET", "http://localhost:8001/list", nil)
+		req.Header.Set("Origin", tc.origin)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != tc.want || rec.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("%q: %d %v", tc.origin, rec.Code, rec.Header())
+		}
+		if tc.want == 403 && rec.Header().Get("Access-Control-Allow-Origin") != "" {
+			t.Fatal("unexpected CORS access")
+		}
+	}
+	for _, path := range []string{"/private-path-123", "/static/private-path-123"} {
+		router.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", path, nil))
+	}
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest("GET", "/metrics", nil))
+	if strings.Contains(rec.Body.String(), "private-path-123") {
+		t.Fatal("retained raw request path")
 	}
 }

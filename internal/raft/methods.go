@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-// Run starts the node's background election, proposal, and commit loops.
+// Run starts the node's background election loop.
 func (n *Node) Run() {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -18,8 +18,6 @@ func (n *Node) Run() {
 	n.running = true
 	n.lastContact = time.Now()
 	n.wg.Go(n.electionLoop)
-	n.wg.Go(n.proposalLoop)
-	n.wg.Go(n.commitLoop)
 }
 
 func (n *Node) electionLoop() {
@@ -33,11 +31,11 @@ func (n *Node) electionLoop() {
 			return
 		case <-time.After(timeout):
 		}
-		n.campaign(timeout)
+		n.startElection(timeout)
 	}
 }
 
-func (n *Node) campaign(timeout time.Duration) {
+func (n *Node) startElection(timeout time.Duration) {
 	n.serial.Lock()
 	defer n.serial.Unlock()
 	n.mu.Lock()
@@ -55,58 +53,52 @@ func (n *Node) campaign(timeout time.Duration) {
 	if n.saveLocked(n.commitIndex) != nil {
 		return
 	}
+
+	becomeLeader := func() {
+		n.state, n.leaderID = Leader, n.membership.ID
+		n.progress = make(map[string]*progress)
+		term := n.currTerm
+		for _, peer := range n.membership.Peers {
+			p := &progress{wake: make(chan struct{}, 1), next: uint64(len(n.logEntries)) + 1}
+			n.progress[peer] = p
+			n.wg.Go(func() { n.replicator(peer, term, p) })
+		}
+		n.appendLeaderLocked([]WALEntry{{Op: OpNoop, Term: term}})
+	}
+
 	votes := map[string]bool{n.membership.ID: true}
 	if len(votes) >= n.membership.quorum() {
-		n.winLocked()
+		becomeLeader()
 		return
 	}
 	last := uint64(len(n.logEntries))
-	a := RequestArgs{ClusterID: n.membership.ClusterID, Term: n.currTerm, CandidateID: n.membership.ID, LastLogIndex: last, LastLogTerm: n.termAt(last)}
+	args := RequestArgs{ClusterID: n.membership.ClusterID, Term: n.currTerm, CandidateID: n.membership.ID, LastLogIndex: last, LastLogTerm: n.termAt(last)}
 	for _, peer := range n.membership.Peers {
 		n.wg.Go(func() {
 			ctx, cancel := context.WithTimeout(n.ctx, n.Config.RequestTimeout)
 			defer cancel()
-			r, err := n.transport.RequestVote(ctx, peer, a)
-			if err != nil || r.VoterID != peer || r.ClusterID != a.ClusterID {
+			reply, err := n.transport.RequestVote(ctx, peer, args)
+			if err != nil || reply.VoterID != peer || reply.ClusterID != args.ClusterID {
 				return
 			}
 			n.serial.Lock()
 			defer n.serial.Unlock()
 			n.mu.Lock()
 			defer n.mu.Unlock()
-			if n.observeTermLocked(r.Term) != nil || !r.VoteGranted || r.Term != a.Term || n.currTerm != a.Term || n.state != Candidate {
+			if n.observeTermLocked(reply.Term) != nil || !reply.VoteGranted || reply.Term != args.Term || n.currTerm != args.Term || n.state != Candidate {
 				return
 			}
 			votes[peer] = true
 			if len(votes) >= n.membership.quorum() {
-				n.winLocked()
+				becomeLeader()
 			}
 		})
 	}
 }
 
-// serial keeps client proposals behind the leader's first current-term entry.
-func (n *Node) winLocked() {
-	n.state, n.leaderID = Leader, n.membership.ID
-	n.progress = make(map[string]*progress)
-	term := n.currTerm
-	for _, peer := range n.membership.Peers {
-		p := &progress{wake: make(chan struct{}, 1), next: uint64(len(n.logEntries)) + 1}
-		n.progress[peer] = p
-		n.wg.Go(func() { n.replicator(peer, term, p) })
-	}
-	n.replicateLocked()
-	n.proposeLocked(WALEntry{Op: OpNoop, Term: term})
-}
-
-func (n *Node) replicateLocked() {
-	for _, p := range n.progress {
-		signal(p.wake)
-	}
-}
-
-// ReplicateEntry hands the command to the node. After handoff only the
-// caller's wait can be canceled. Replication continues until leadership ends.
+// ReplicateEntry hands the command to the leader via AppendEntries. After
+// handoff only the caller's wait can be canceled; replication continues until
+// leadership ends.
 func (n *Node) ReplicateEntry(ctx context.Context, e WALEntry) (uint64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
@@ -120,77 +112,59 @@ func (n *Node) ReplicateEntry(ctx context.Context, e WALEntry) (uint64, error) {
 		n.mu.Unlock()
 		return 0, ErrNotLeader
 	}
-	e.Idx, e.Term = 1, n.currTerm
+	term := n.currTerm
 	n.mu.Unlock()
-	if e.Op == OpNoop || !validEntry(e, 1, 0, e.Term) {
+
+	e.Idx, e.Term = 1, term
+	if e.Op == OpNoop || !validEntry(e, 1, 0, term) {
 		return 0, errors.New("raft: invalid client command")
 	}
+	e.Idx = 0
+
 	wait, cancel := context.WithTimeout(ctx, max(time.Second, 10*n.Config.RequestTimeout))
 	defer cancel()
-	p := proposal{entry: e, assigned: make(chan uint64, 1)}
-	select {
-	case n.proposals <- p:
-	case <-wait.Done():
-		return 0, waitError(ctx)
-	case <-n.ctx.Done():
-		return 0, n.ctx.Err()
-	}
-	select {
-	case idx := <-p.assigned:
-		if idx == 0 {
-			return 0, ErrNotLeader
+
+	entries := []WALEntry{e}
+	reply, err := n.AppendEntries(wait, AppendArgs{
+		ClusterID: n.membership.ClusterID,
+		Term:      term,
+		LeaderID:  n.membership.ID,
+		Entries:   entries,
+	})
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+			return 0, ErrNoQuorum
 		}
-		if err := n.waitApplied(wait, idx, e.Term); err != nil {
-			if errors.Is(err, context.DeadlineExceeded) {
-				return 0, waitError(ctx)
-			}
-			return 0, err
+		return 0, err
+	}
+	if !reply.Success {
+		return 0, ErrNotLeader
+	}
+	if err := n.waitApplied(wait, entries[0].Idx, term); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+			return 0, ErrNoQuorum
 		}
-		return idx, nil
-	case <-wait.Done():
-		return 0, waitError(ctx)
-	case <-n.ctx.Done():
-		return 0, n.ctx.Err()
+		return 0, err
 	}
+	return entries[0].Idx, nil
 }
 
-func waitError(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
+func (n *Node) appendLeaderLocked(entries []WALEntry) bool {
+	base := uint64(len(n.logEntries))
+	for i := range entries {
+		entries[i].Idx = base + uint64(i) + 1
 	}
-	return ErrNoQuorum
+	if n.appendLocked(entries) != nil {
+		return false
+	}
+	for _, p := range n.progress {
+		signal(p.wake)
+	}
+	n.advanceCommitLocked()
+	return true
 }
 
-func (n *Node) proposalLoop() {
-	for {
-		select {
-		case <-n.ctx.Done():
-			return
-		case p := <-n.proposals:
-			n.serial.Lock()
-			n.mu.Lock()
-			var index uint64
-			if n.Ready() && !n.draining && n.state == Leader && p.entry.Term == n.currTerm {
-				index = n.proposeLocked(p.entry)
-			}
-			n.mu.Unlock()
-			n.serial.Unlock()
-			p.assigned <- index
-		}
-	}
-}
-
-func (n *Node) proposeLocked(e WALEntry) uint64 {
-	e.Idx = uint64(len(n.logEntries)) + 1
-	if n.appendLocked([]WALEntry{e}) != nil {
-		return 0
-	}
-	n.replicateLocked()
-	n.advanceLocked()
-	return e.Idx
-}
-
-func (n *Node) advanceLocked() {
+func (n *Node) advanceCommitLocked() {
 	matches := []uint64{uint64(len(n.logEntries))}
 	for _, p := range n.progress {
 		matches = append(matches, p.match)
