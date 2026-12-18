@@ -100,31 +100,6 @@ func StateAt(entries []Entry) map[string]string {
 	return data
 }
 
-// observeTerm steps down for a higher term or the current leader and releases displaced clients.
-func (n *Node) observeTerm(term uint64, leader string) error {
-	if !n.Ready() {
-		return n.ctx.Err()
-	}
-	if term == 0 || term < n.currentTerm || term == n.currentTerm && leader == "" {
-		return nil
-	}
-	if n.role == Leader {
-		for _, done := range n.waiters {
-			close(done)
-		}
-		clear(n.waiters)
-		if leader == "" {
-			n.resetDeadline()
-		}
-	}
-	n.role, n.leaderID = Follower, leader
-	if term == n.currentTerm {
-		return nil
-	}
-	n.currentTerm, n.votedFor = term, ""
-	return n.persist(n.commitIndex)
-}
-
 // persist syncs a changed log suffix before metadata and publishes only durable progress.
 func (n *Node) persist(commit uint64, entries ...Entry) error {
 	// Caller holds serial and mu. Only serial stays held during disk I/O.

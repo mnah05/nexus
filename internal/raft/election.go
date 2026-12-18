@@ -7,6 +7,50 @@ import (
 	"time"
 )
 
+// VoteArgs is the RequestVote payload a candidate sends to each peer.
+// LastLogIndex and LastLogTerm let a voter reject a candidate whose log is behind.
+type VoteArgs struct {
+	ClusterID    string `json:"cluster_id"`
+	Term         uint64 `json:"term"`
+	CandidateID  string `json:"candidate_id"`
+	LastLogIndex uint64 `json:"last_log_index"`
+	LastLogTerm  uint64 `json:"last_log_term"`
+}
+
+// VoteReply is a peer's response to VoteArgs. A higher Term means the
+// candidate is stale and must step down.
+type VoteReply struct {
+	ClusterID   string `json:"cluster_id"`
+	VoterID     string `json:"voter_id"`
+	Term        uint64 `json:"term"`
+	VoteGranted bool   `json:"vote_granted"`
+}
+
+// observeTerm steps down for a higher term or the current leader and releases displaced clients.
+func (n *Node) observeTerm(term uint64, leader string) error {
+	if !n.Ready() {
+		return n.ctx.Err()
+	}
+	if term == 0 || term < n.currentTerm || term == n.currentTerm && leader == "" {
+		return nil
+	}
+	if n.role == Leader {
+		for _, done := range n.waiters {
+			close(done)
+		}
+		clear(n.waiters)
+		if leader == "" {
+			n.resetDeadline()
+		}
+	}
+	n.role, n.leaderID = Follower, leader
+	if term == n.currentTerm {
+		return nil
+	}
+	n.currentTerm, n.votedFor = term, ""
+	return n.persist(n.commitIndex)
+}
+
 // resetDeadline chooses a fresh election timeout under mu.
 func (n *Node) resetDeadline() {
 	timeout := n.ElectionMinTime

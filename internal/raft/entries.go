@@ -7,6 +7,72 @@ import (
 	"time"
 )
 
+// OpType identifies a replicated key/value mutation.
+type OpType string
+
+const (
+	OpSet  OpType = "SET"
+	OpDel  OpType = "DEL"
+	OpNoop OpType = "NOOP"
+)
+
+// Entry is the replicated command stored in the Raft log.
+type Entry struct {
+	Idx  uint64
+	Op   OpType
+	Term uint64
+	Key  string
+	Val  string
+}
+
+// AppendArgs is sent by the leader for heartbeats and log replication. An empty
+// Entries slice is a heartbeat. PrevLogIndex/PrevLogTerm let the follower verify
+// that its log matches the leader's right before the new entries.
+type AppendArgs struct {
+	ClusterID    string  `json:"cluster_id"`
+	Term         uint64  `json:"term"`
+	LeaderID     string  `json:"leader_id"`
+	PrevLogIndex uint64  `json:"prev_log_index"`
+	PrevLogTerm  uint64  `json:"prev_log_term"`
+	Entries      []Entry `json:"entries,omitempty"`
+	LeaderCommit uint64  `json:"leader_commit"`
+}
+
+// AppendReply is a follower's response to AppendArgs.
+type AppendReply struct {
+	ClusterID     string `json:"cluster_id"`
+	VoterID       string `json:"voter_id"`
+	Term          uint64 `json:"term"`
+	Success       bool   `json:"success"`
+	ConflictIndex uint64 `json:"conflict_index,omitempty"`
+}
+
+// lastIndex excludes the sentinel stored at index zero. Call with mu held.
+func (n *Node) lastIndex() uint64 { return uint64(len(n.log) - 1) }
+
+// lastTerm returns zero for an empty log. Call with mu held.
+func (n *Node) lastTerm() uint64 { return n.log[n.lastIndex()].Term }
+
+// validEntry checks index continuity, term ordering, and payloads on receipt and recovery.
+func validEntry(e Entry, index, prevTerm, term uint64) bool {
+	if e.Idx != index || index == 0 || e.Term == 0 || e.Term < prevTerm || e.Term > term {
+		return false
+	}
+	return e.validCommand()
+}
+
+func (e Entry) validCommand() bool {
+	switch e.Op {
+	case OpSet:
+		return e.Key != ""
+	case OpDel:
+		return e.Key != "" && e.Val == ""
+	case OpNoop:
+		return e.Key == "" && e.Val == ""
+	}
+	return false
+}
+
 // Submit queues a client command on the leader and waits for local application.
 func (n *Node) Submit(ctx context.Context, e Entry) (uint64, error) {
 	if err := ctx.Err(); err != nil {
@@ -30,7 +96,7 @@ func (n *Node) Submit(ctx context.Context, e Entry) (uint64, error) {
 	wait, cancel := context.WithTimeoutCause(ctx, max(time.Second, 10*n.RequestTimeout), ErrNoQuorum)
 	defer cancel()
 	done := make(chan uint64, 1)
-	// The commit worker takes serial and mu before accepting a write to disk.
+	// The commit worker runs this with serial and mu held.
 	submit := func() {
 		if wait.Err() != nil || !n.Ready() {
 			return
@@ -176,8 +242,6 @@ func (n *Node) replicate() {
 		}
 	}
 }
-
-var errMembership = errors.New("raft: wrong cluster or sender")
 
 // AppendEntries verifies the leader's prefix and durably replaces only conflicting uncommitted entries.
 func (n *Node) AppendEntries(ctx context.Context, a AppendArgs) (AppendReply, error) {

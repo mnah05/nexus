@@ -127,25 +127,6 @@ func (h HardState) validVote() bool {
 	return h.VotedFor == "" || h.CurrentTerm > 0 && slices.Contains(h.Voters, h.VotedFor)
 }
 
-func validEntry(e Entry, index, prevTerm, term uint64) bool {
-	if e.Idx != index || index == 0 || e.Term == 0 || e.Term < prevTerm || e.Term > term {
-		return false
-	}
-	return e.validCommand()
-}
-
-func (e Entry) validCommand() bool {
-	switch e.Op {
-	case OpSet:
-		return e.Key != ""
-	case OpDel:
-		return e.Key != "" && e.Val == ""
-	case OpNoop:
-		return e.Key == "" && e.Val == ""
-	}
-	return false
-}
-
 func (s *fileStorage) loadLog(h HardState) ([]Entry, error) {
 	r := bufio.NewReader(s.log)
 	var entries []Entry

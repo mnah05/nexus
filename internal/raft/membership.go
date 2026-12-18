@@ -11,6 +11,8 @@ import (
 	"strings"
 )
 
+var errMembership = errors.New("raft: wrong cluster or sender")
+
 // Membership is fixed for a data directory. The digest detects configuration
 // mistakes on the wire. It does not authenticate a peer.
 type Membership struct {

@@ -11,6 +11,13 @@ import (
 	"time"
 )
 
+// NodeTransport sends Raft RPCs to peers. Implemented over HTTP in production
+// and in-memory in tests.
+type NodeTransport interface {
+	RequestVote(ctx context.Context, addr string, args VoteArgs) (VoteReply, error)
+	AppendEntries(ctx context.Context, addr string, args AppendArgs) (AppendReply, error)
+}
+
 // MaxAppendBytes allows a 1 MiB value even after JSON escaping.
 const MaxAppendBytes = 8 << 20
 
@@ -57,8 +64,7 @@ func batchSize(entries []Entry) int {
 	return count
 }
 
-// AppendEntries is called by the LEADER's replicator to send a heartbeat or
-// log entries over HTTP to a peer's AppendEntries handler.
+// AppendEntries sends a heartbeat or a batch of log entries to a peer.
 func (t *httpTransport) AppendEntries(ctx context.Context, addr string, args AppendArgs) (AppendReply, error) {
 	// Split pending suffixes so a long outage cannot produce an unbounded
 	// request. Only the last successful batch acknowledges the proposal.
