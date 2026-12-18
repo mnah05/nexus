@@ -1,4 +1,4 @@
-.PHONY: smoke docker-up docker-down help build run test cluster-start cluster-status cluster-stop cluster-clean open-ui clean
+.PHONY: docker-up docker-down help build run test cluster-start cluster-status cluster-stop cluster-clean open-ui clean
 
 # Default binary name
 BIN := nexus-server
@@ -26,9 +26,6 @@ build: ## Build the Nexus server binary with embedded web UI
 run: build ## Run a one-voter Raft node on :8080
 	@echo "$(GREEN)Starting one-voter Nexus Raft node on http://localhost:8080$(RESET)"
 	@./$(BIN) wal.log
-
-smoke: ## Run isolated 1, 3, 5 and 7 voter HTTP process tests
-	@python3 scripts/smoke.py
 
 test: ## Run unit and race tests across all packages
 	@echo "$(CYAN)Running tests with race detector...$(RESET)"
