@@ -117,7 +117,7 @@ func (n *Node) startElection(timeout time.Duration) {
 			defer n.serial.Unlock()
 			n.mu.Lock()
 			defer n.mu.Unlock()
-			if n.observeTerm(reply.Term) != nil || !reply.VoteGranted || reply.Term != args.Term || n.currentTerm != args.Term || n.role != Candidate {
+			if n.observeTerm(reply.Term, "") != nil || !reply.VoteGranted || reply.Term != args.Term || n.currentTerm != args.Term || n.role != Candidate {
 				return
 			}
 			votes[peer] = true
@@ -140,7 +140,7 @@ func (n *Node) RequestVote(ctx context.Context, a VoteArgs) (VoteReply, error) {
 	if err := ctx.Err(); err != nil {
 		return VoteReply{}, err
 	}
-	if err := n.observeTerm(a.Term); err != nil {
+	if err := n.observeTerm(a.Term, ""); err != nil {
 		return VoteReply{}, err
 	}
 	r := VoteReply{Term: n.currentTerm, ClusterID: n.membership.ClusterID, VoterID: n.membership.ID}

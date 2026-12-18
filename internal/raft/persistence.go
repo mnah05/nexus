@@ -58,16 +58,27 @@ func OpenNode(ctx context.Context, id string, peers []string, kv PersistentStore
 		disk.Close()
 		return nil, errors.New("raft: recovered KV state disagrees with Raft history")
 	}
-	ctx, cancel := context.WithCancel(ctx)
+	ctx, cancel := context.WithCancelCause(ctx)
 	n := &Node{
 		Config: DefaultConfig(id, m.Peers), membership: m, store: kv, transport: tr, storage: disk,
 		currentTerm: h.CurrentTerm, votedFor: h.VotedFor, commitIndex: h.CommitIndex, lastApplied: applied, log: append([]Entry{{}}, entries...),
-		ctx: ctx, cancel: cancel, changed: make(chan struct{}), applyWake: make(chan struct{}, 1),
+		ctx: ctx, cancel: cancel, applyWake: make(chan struct{}, 1),
 		commitWake: make(chan struct{}, 1), waiters: make(map[uint64]chan uint64),
 	}
-	n.wg.Go(n.applyLoop)
-	signal(n.applyWake)
-	if err := n.waitApplied(ctx, h.CommitIndex, 0); err != nil {
+	var replay chan uint64
+	if applied < h.CommitIndex {
+		replay = make(chan uint64, 1)
+		n.waiters[h.CommitIndex] = replay
+		signal(n.applyWake)
+	}
+	n.wg.Go(n.apply)
+	if replay != nil {
+		select {
+		case <-replay:
+		case <-ctx.Done():
+		}
+	}
+	if err := context.Cause(ctx); err != nil {
 		n.Close()
 		return nil, fmt.Errorf("raft: replay committed entries: %w", err)
 	}
@@ -90,7 +101,7 @@ func StateAt(entries []Entry) map[string]string {
 
 func (n *Node) failLocked(err error) error {
 	n.role, n.leaderID = Follower, ""
-	n.cancel()
+	n.cancel(err)
 	n.Config.Log.Error("Raft stopped, restart required", "node", n.membership.ID, "term", n.currentTerm, "commit", n.commitIndex, "applied", n.lastApplied, "error", err)
 	return err
 }
@@ -125,16 +136,25 @@ func (n *Node) Term() uint64 { return n.Status().Term }
 // Ready reports whether the node has not been stopped or failed.
 func (n *Node) Ready() bool { return n.ctx.Err() == nil }
 
-// observeTerm steps down and persists a higher term before any response.
-func (n *Node) observeTerm(term uint64) error {
+// observeTerm steps down for a higher term or the current leader and releases displaced clients.
+func (n *Node) observeTerm(term uint64, leader string) error {
 	if !n.Ready() {
 		return n.ctx.Err()
 	}
-	if term <= n.currentTerm {
+	if term == 0 || term < n.currentTerm || term == n.currentTerm && leader == "" {
 		return nil
 	}
-	n.currentTerm, n.votedFor, n.leaderID, n.role = term, "", "", Follower
-	n.notifyLocked()
+	if n.role == Leader {
+		for _, done := range n.waiters {
+			close(done)
+		}
+		clear(n.waiters)
+	}
+	n.role, n.leaderID = Follower, leader
+	if term == n.currentTerm {
+		return nil
+	}
+	n.currentTerm, n.votedFor = term, ""
 	return n.persist(n.commitIndex)
 }
 
@@ -193,23 +213,8 @@ func signal(ch chan struct{}) {
 	}
 }
 
-func (n *Node) notifyLocked() {
-	if n.role != Leader {
-		for idx, done := range n.waiters {
-			done <- 0
-			delete(n.waiters, idx)
-		}
-	} else if done := n.waiters[n.lastApplied]; done != nil {
-		done <- n.lastApplied
-		delete(n.waiters, n.lastApplied)
-	}
-	close(n.changed)
-	n.changed = make(chan struct{})
-}
-
-// applyLoop [ALL ROLES] runs on both leader and followers to apply newly
-// committed entries to the KV store (and its WAL) in log order.
-func (n *Node) applyLoop() {
+// apply delivers the committed prefix to the KV in order and wakes each index's waiter.
+func (n *Node) apply() {
 	for {
 		select {
 		case <-n.ctx.Done():
@@ -227,34 +232,12 @@ func (n *Node) applyLoop() {
 				break
 			}
 			n.lastApplied = e.Idx
-			n.notifyLocked()
+			if done := n.waiters[e.Idx]; done != nil {
+				done <- e.Idx
+				delete(n.waiters, e.Idx)
+			}
 		}
 		n.mu.Unlock()
-	}
-}
-
-// waitApplied [LEADER or startup replay] blocks until index is applied to the
-// KV store (or leadership is lost when term != 0).
-// A zero term is reserved for startup replay, which does not need leadership.
-func (n *Node) waitApplied(ctx context.Context, index, term uint64) error {
-	for {
-		n.mu.Lock()
-		if term != 0 && (n.role != Leader || n.currentTerm != term) {
-			n.mu.Unlock()
-			return ErrNotLeader
-		}
-		done, changed := n.lastApplied >= index, n.changed
-		n.mu.Unlock()
-		if done {
-			return n.ctx.Err()
-		}
-		select {
-		case <-changed:
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-n.ctx.Done():
-			return n.ctx.Err()
-		}
 	}
 }
 
@@ -268,7 +251,7 @@ func (n *Node) Drain() {
 // Close stops all background loops, waits for in-flight RPCs, and closes storage.
 func (n *Node) Close() {
 	n.mu.Lock()
-	n.cancel()
+	n.cancel(nil)
 	n.role, n.leaderID = Follower, ""
 	n.mu.Unlock()
 	n.wg.Wait()

@@ -21,6 +21,56 @@ func TestRejectSelfAsRemoteLeader(t *testing.T) {
 	}
 }
 
+func TestStepDownReleasesDisplacedWaiter(t *testing.T) {
+	s := &recordingStore{}
+	sent, release := make(chan struct{}, len(peers)), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	tr := fakeRPC{append: func(ctx context.Context, id string, a AppendArgs) (AppendReply, error) {
+		if len(a.Entries) != 0 && a.Entries[0].Op == OpSet {
+			sent <- struct{}{}
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return AppendReply{}, ctx.Err()
+			}
+		}
+		return ack(id, a), nil
+	}}
+	n := openTest(t, filepath.Join(t.TempDir(), "raft"), s, tr, peers...)
+	n.Config.RequestTimeout = 5 * time.Second
+	cmd := Entry{Op: OpSet, Key: "k", Val: "displaced"}
+	if _, err := n.Submit(t.Context(), cmd); !errors.Is(err, ErrNotLeader) {
+		t.Fatal("follower accepted a command", err)
+	}
+	start(t, n)
+	done := make(chan error, 1)
+	go func() { _, err := n.Submit(t.Context(), cmd); done <- err }()
+	await(t, func() bool { return len(sent) == len(peers) })
+	a := AppendArgs{
+		ClusterID: n.membership.ClusterID, LeaderID: peers[0], Term: 2,
+		PrevLogIndex: 1, PrevLogTerm: 1, LeaderCommit: 2,
+		Entries: []Entry{{Idx: 2, Term: 2, Op: OpSet, Key: "k", Val: "replacement"}},
+	}
+	if r, err := n.AppendEntries(t.Context(), a); err != nil || !r.Success {
+		t.Fatal(r, err)
+	}
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrNotLeader) {
+			t.Fatal("wrong result for displaced command", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("client still waiting after step-down")
+	}
+	unblock()
+	await(t, func() bool { return n.Status().AppliedIndex == 2 })
+	n.Close()
+	if s.List()["k"] != "replacement" || len(n.waiters) != 0 {
+		t.Fatal("late reply changed the outcome", s.List(), n.waiters)
+	}
+}
+
 func TestCancelDuringCommitSync(t *testing.T) {
 	n := openTest(t, filepath.Join(t.TempDir(), "raft"), &recordingStore{}, nil)
 	entered, release := make(chan struct{}), make(chan struct{})

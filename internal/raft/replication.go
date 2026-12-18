@@ -127,7 +127,7 @@ func (n *Node) replicate() {
 				defer n.serial.Unlock()
 				n.mu.Lock()
 				defer n.mu.Unlock()
-				_ = n.observeTerm(r.Term)
+				_ = n.observeTerm(r.Term, "")
 				return
 			}
 			n.mu.Lock()
@@ -180,18 +180,14 @@ func (n *Node) AppendEntries(ctx context.Context, a AppendArgs) (AppendReply, er
 	if err := ctx.Err(); err != nil {
 		return AppendReply{}, err
 	}
-	if err := n.observeTerm(a.Term); err != nil {
+	if err := n.observeTerm(a.Term, a.LeaderID); err != nil {
 		return AppendReply{}, err
 	}
 	r := AppendReply{Term: n.currentTerm, ClusterID: n.membership.ClusterID, VoterID: n.membership.ID}
 	if a.Term == 0 || a.Term != n.currentTerm {
 		return r, nil
 	}
-	if n.role != Follower {
-		n.role = Follower
-		n.notifyLocked()
-	}
-	n.role, n.leaderID, n.lastContact = Follower, a.LeaderID, time.Now()
+	n.lastContact = time.Now()
 
 	prev := a.PrevLogIndex
 	if prev > n.lastIndex() {

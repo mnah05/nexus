@@ -157,16 +157,15 @@ type Node struct {
 	log                      []Entry
 	commitIndex, lastApplied uint64
 
-	// A leader owns one replication worker per peer for its term.
+	// These slices share the order of membership.Peers for the current leader term.
 	nextIndex, matchIndex []uint64
 	contact               []time.Time
 	sending               []bool
-	changed               chan struct{}
 	applyWake             chan struct{}
 	commitWake            chan struct{}
 	waiters               map[uint64]chan uint64
 	ctx                   context.Context
-	cancel                context.CancelFunc
+	cancel                context.CancelCauseFunc
 	wg                    sync.WaitGroup
 }
 
