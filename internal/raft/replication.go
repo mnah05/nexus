@@ -139,24 +139,24 @@ func (n *Node) AppendEntries(args AppendArgs) (AppendReply, error) {
 		}
 
 		// Append the remaining entries from the leader.
+		// Request 1 (replication): this marks changed=true so n.log is persisted
+		// to disk before replying Success=true, while n.commitIndex stays unchanged
+		// until a majority acknowledges and the leader sends a higher LeaderCommit.
 		n.log = append(n.log, args.Entries[i:]...)
 		changed = true
 		break
 	}
 
 	// Case 5: Commit advancement (runs on both heartbeats and replication RPCs).
-	// LeaderCommit is the highest log index that a majority of nodes have saved,
-	// so it is now safe for every node to apply up to that index.
-	// We cap at lastMatched (the last index we actually verified in this RPC)
-	// so a lagging follower never commits entries it hasn't received yet.
+	// Request 2 (next heartbeat or write): once a majority has persisted an entry,
+	// the leader raises args.LeaderCommit. When args.LeaderCommit > n.commitIndex,
+	// we advance n.commitIndex, mark changed=true to persist it, and then apply
+	// those entries to the KV store below.
+	// Capped at lastMatched so a lagging follower never commits unverified entries.
 	lastMatched := args.PrevLogIndex + uint64(len(args.Entries))
 
 	if args.LeaderCommit > n.commitIndex {
-		newCommit := args.LeaderCommit
-
-		if newCommit > lastMatched {
-			newCommit = lastMatched
-		}
+		newCommit := min(args.LeaderCommit, lastMatched)
 
 		if newCommit > n.commitIndex {
 			n.commitIndex = newCommit
@@ -164,7 +164,8 @@ func (n *Node) AppendEntries(args AppendArgs) (AppendReply, error) {
 		}
 	}
 
-	// Persist both log changes and commitIndex before replying Success=true.
+	// Persist any log appends/truncations and/or commitIndex update to disk
+	// before replying Success=true or applying to the KV store.
 	if changed {
 		if err := n.persist(); err != nil {
 			n.failLocked(err)
