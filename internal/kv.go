@@ -33,12 +33,12 @@ type KV struct {
 
 // NewKV recovers local state. Start snapshots with SetTiming after Raft validation.
 func NewKV(walPath string) (*KV, error) {
-	wal, err := OpenWal(walPath)
+	wal, err := OpenWAL(walPath)
 	if err != nil {
 		return nil, err
 	}
 	kv := &KV{
-		store:    NewMap[string](),
+		store:    NewStore[string](),
 		wal:      wal,
 		snapPath: walPath + ".snap",
 	}

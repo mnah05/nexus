@@ -5,12 +5,11 @@ import "maps"
 import "sync"
 
 type Store[V any] struct {
-	mu   sync.RWMutex
-	m    map[string]V
-	term int //for future multi node store use
+	mu sync.RWMutex
+	m  map[string]V
 }
 
-func NewMap[V any]() *Store[V] {
+func NewStore[V any]() *Store[V] {
 	return &Store[V]{
 		m: make(map[string]V),
 	}

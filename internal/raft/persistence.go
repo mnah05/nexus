@@ -18,7 +18,7 @@ type PersistentStore interface {
 
 // OpenNode validates both histories and drains the committed prefix before
 // allowing timers, snapshots or HTTP traffic.
-func OpenNode(ctx context.Context, id string, peers []string, kv PersistentStore, tr NodeTransport, path string) (*RaftNode, error) {
+func OpenNode(ctx context.Context, id string, peers []string, kv PersistentStore, tr NodeTransport, path string) (*Node, error) {
 	m, err := NewMembership(id, peers)
 	if err != nil {
 		return nil, err
@@ -47,8 +47,8 @@ func OpenNode(ctx context.Context, id string, peers []string, kv PersistentStore
 		return nil, errors.New("raft: recovered KV state disagrees with Raft history")
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	n := &RaftNode{
-		Config: DefaultRaftConfig(id, m.Peers), membership: m, store: kv, transport: tr, storage: disk,
+	n := &Node{
+		Config: DefaultConfig(id, m.Peers), membership: m, store: kv, transport: tr, storage: disk,
 		currTerm: h.CurrentTerm, votedFor: h.VotedFor, commitIndex: h.CommitIndex, applied: applied, logEntries: entries,
 		ctx: ctx, cancel: cancel, changed: make(chan struct{}), commitWake: make(chan struct{}, 1), applyWake: make(chan struct{}, 1), proposals: make(chan proposal),
 	}
@@ -75,16 +75,16 @@ func StateAt(entries []WALEntry) map[string]string {
 	return data
 }
 
-func (n *RaftNode) failLocked(err error) error {
+func (n *Node) failLocked(err error) error {
 	n.state, n.leaderID = Follower, ""
 	n.cancel()
 	n.Config.Log.Error("Raft stopped, restart required", "node", n.membership.ID, "term", n.currTerm, "commit", n.commitIndex, "applied", n.applied, "error", err)
 	return err
 }
 
-func (n *RaftNode) Ready() bool { return n.ctx.Err() == nil }
+func (n *Node) Ready() bool { return n.ctx.Err() == nil }
 
-func (n *RaftNode) termAt(index uint64) uint64 {
+func (n *Node) termAt(index uint64) uint64 {
 	if index == 0 {
 		return 0
 	}
@@ -93,7 +93,7 @@ func (n *RaftNode) termAt(index uint64) uint64 {
 
 // All durable transitions below require serial and mu. Publish the new
 // commit point only after the file and containing directory have synced.
-func (n *RaftNode) saveLocked(commit uint64) error {
+func (n *Node) saveLocked(commit uint64) error {
 	h := HardState{Version: FormatVersion, NodeID: n.membership.ID, Voters: n.membership.Voters, CurrentTerm: n.currTerm, VotedFor: n.votedFor, CommitIndex: commit}
 	n.mu.Unlock()
 	err := n.storage.SaveHardState(h)
@@ -104,7 +104,7 @@ func (n *RaftNode) saveLocked(commit uint64) error {
 	return n.ctx.Err()
 }
 
-func (n *RaftNode) observeTermLocked(term uint64) error {
+func (n *Node) observeTermLocked(term uint64) error {
 	if !n.Ready() {
 		return n.ctx.Err()
 	}
@@ -116,7 +116,7 @@ func (n *RaftNode) observeTermLocked(term uint64) error {
 	return n.saveLocked(n.commitIndex)
 }
 
-func (n *RaftNode) appendLocked(entries []WALEntry) error {
+func (n *Node) appendLocked(entries []WALEntry) error {
 	first := entries[0].Idx
 	if first <= n.commitIndex {
 		return errors.New("raft: cannot overwrite committed entries")
@@ -144,7 +144,7 @@ func (n *RaftNode) appendLocked(entries []WALEntry) error {
 	return nil
 }
 
-func (n *RaftNode) commitLocked(index uint64) error {
+func (n *Node) commitLocked(index uint64) error {
 	if index <= n.commitIndex {
 		return nil
 	}
@@ -166,12 +166,12 @@ func signal(ch chan struct{}) {
 	}
 }
 
-func (n *RaftNode) notifyLocked() {
+func (n *Node) notifyLocked() {
 	close(n.changed)
 	n.changed = make(chan struct{})
 }
 
-func (n *RaftNode) applyLoop() {
+func (n *Node) applyLoop() {
 	for {
 		select {
 		case <-n.ctx.Done():
@@ -196,7 +196,7 @@ func (n *RaftNode) applyLoop() {
 }
 
 // A zero term is reserved for startup replay, which does not need leadership.
-func (n *RaftNode) waitApplied(ctx context.Context, index, term uint64) error {
+func (n *Node) waitApplied(ctx context.Context, index, term uint64) error {
 	for {
 		n.mu.Lock()
 		if term != 0 && (n.state != Leader || n.currTerm != term) {
@@ -218,13 +218,13 @@ func (n *RaftNode) waitApplied(ctx context.Context, index, term uint64) error {
 	}
 }
 
-func (n *RaftNode) Drain() {
+func (n *Node) Drain() {
 	n.mu.Lock()
 	n.draining = true
 	n.mu.Unlock()
 }
 
-func (n *RaftNode) Close() {
+func (n *Node) Close() {
 	n.mu.Lock()
 	n.cancel()
 	n.state, n.leaderID = Follower, ""

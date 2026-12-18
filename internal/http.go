@@ -20,8 +20,8 @@ const (
 	MaxKeyLength = 1024
 	// MaxValLength is the maximum allowed length for a value (1 MB).
 	MaxValLength = 1024 * 1024
-	// MaxBodyBytes limits HTTP request bodies to 2 MB to prevent memory exhaustion.
-	MaxBodyBytes = 2 * 1024 * 1024
+	// MaxBodyBytes limits HTTP request bodies to 8 MB to prevent memory exhaustion.
+	MaxBodyBytes = 8 * 1024 * 1024
 )
 
 // writeJSON writes a JSON response with the appropriate Content-Type header.
@@ -50,11 +50,9 @@ func validateKey(key string) error {
 	return nil
 }
 
-// validateVal checks for non-empty value and length limit.
+// validateVal allows an explicit empty string and checks the byte limit.
 func validateVal(val string) error {
-	if val == "" {
-		return fmt.Errorf("val cannot be empty")
-	}
+
 	if len(val) > MaxValLength {
 		return fmt.Errorf("val exceeds maximum length of %d bytes", MaxValLength)
 	}
@@ -73,7 +71,7 @@ func SlogLoggingMiddleware(next http.Handler) http.Handler {
 		if r.URL.Path != "/healthz" && r.URL.Path != "/readyz" && r.URL.Path != "/metrics" && !strings.HasPrefix(r.URL.Path, "/raft/") {
 			slog.Info("http request",
 				"method", r.Method,
-				"path", r.URL.Path,
+				"path", routeLabel(r),
 				"status", rw.statusCode,
 				"duration_ms", duration.Milliseconds(),
 				"remote", r.RemoteAddr,
@@ -82,10 +80,31 @@ func SlogLoggingMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+func dashboardOrigin(origin string) bool {
+	switch origin {
+	case "http://localhost:8001", "http://localhost:8002", "http://localhost:8003", "http://localhost:8080",
+		"http://127.0.0.1:8001", "http://127.0.0.1:8002", "http://127.0.0.1:8003", "http://127.0.0.1:8080":
+		return true
+	}
+	return false
+}
+
 // CORSMiddleware allows cross-origin requests so the web dashboard can communicate across cluster ports.
 func CORSMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Add("Vary", "Origin")
+		if origin := r.Header.Get("Origin"); origin != "" {
+			scheme := "http://"
+			if r.TLS != nil {
+				scheme = "https://"
+			}
+			if origin != scheme+r.Host && !(dashboardOrigin(origin) && dashboardOrigin(scheme+r.Host)) {
+				writeError(w, http.StatusForbidden, "origin not allowed")
+				return
+			}
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+		}
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
 		if r.Method == http.MethodOptions {
@@ -96,8 +115,11 @@ func CORSMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-// NewRouter wires the HTTP API backed by the KV service and optional Raft node.
-func NewRouter(kv *KV, raftNode *raft.RaftNode) http.Handler {
+// NewRouter wires the HTTP API backed by the KV service and recovered Raft node.
+func NewRouter(kv *KV, raftNode *raft.Node) http.Handler {
+	if kv == nil || raftNode == nil || !raftNode.Ready() {
+		panic("NewRouter needs a recovered Raft node and KV")
+	}
 	r := chi.NewRouter()
 
 	// Core middlewares
@@ -122,18 +144,26 @@ func NewRouter(kv *KV, raftNode *raft.RaftNode) http.Handler {
 
 	// Health check endpoint
 	r.Get("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		if !raftNode.Ready() || kv.Closed() {
+			writeError(w, 503, "node unavailable")
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"status": "healthy",
 		})
 	})
 	// Readiness check endpoint
 	r.Get("/readyz", func(w http.ResponseWriter, r *http.Request) {
-		if kv != nil && kv.Closed() {
+		if !raftNode.Ready() {
+			writeError(w, http.StatusServiceUnavailable, "Raft unavailable")
+			return
+		}
+		if kv.Closed() {
 			writeError(w, http.StatusServiceUnavailable, "service is shutting down")
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"status": "ready",
+			"status": "ready", "writable": raftNode.Status().Writable,
 		})
 	})
 	// Metrics endpoint (returns JSON operational metrics)
@@ -142,49 +172,50 @@ func NewRouter(kv *KV, raftNode *raft.RaftNode) http.Handler {
 	})
 
 	// Raft Consensus Endpoints
-	if raftNode != nil {
-		// GET /raft/status returns current cluster state of this node
-		r.Get("/raft/status", func(w http.ResponseWriter, r *http.Request) {
-			st := raftNode.Status()
-			writeJSON(w, http.StatusOK, map[string]any{
-				"id":     st.ID,
-				"role":   st.Role.String(),
-				"term":   st.Term,
-				"leader": st.LeaderID,
-				"peers":  st.Peers,
-			})
+	// GET /raft/status returns current cluster state of this node
+	r.Get("/raft/status", func(w http.ResponseWriter, r *http.Request) {
+		st := raftNode.Status()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"id":     st.ID,
+			"role":   st.Role.String(),
+			"term":   st.Term,
+			"leader": st.LeaderID,
+			"peers":  st.Peers, "cluster_id": st.ClusterID, "writable": st.Writable,
+			"last_index": st.LastIndex, "commit_index": st.CommitIndex, "applied_index": st.AppliedIndex, "applied_term": st.AppliedTerm,
 		})
+	})
 
-		// POST /raft/request-vote handles incoming vote requests from candidates
-		r.Post("/raft/request-vote", func(w http.ResponseWriter, r *http.Request) {
-			var args raft.RequestArgs
-			if err := json.NewDecoder(r.Body).Decode(&args); err != nil {
-				writeError(w, http.StatusBadRequest, "bad json: "+err.Error())
-				return
-			}
-			reply, err := raftNode.HandleRequestVote(r.Context(), args)
-			if err != nil {
-				writeError(w, http.StatusServiceUnavailable, err.Error())
-				return
-			}
-			writeJSON(w, http.StatusOK, reply)
-		})
+	// POST /raft/request-vote handles incoming vote requests from candidates
+	r.Post("/raft/request-vote", func(w http.ResponseWriter, r *http.Request) {
+		r.Body = http.MaxBytesReader(w, r.Body, MaxBodyBytes)
+		var args raft.RequestArgs
+		if err := json.NewDecoder(r.Body).Decode(&args); err != nil {
+			writeError(w, http.StatusBadRequest, "bad json: "+err.Error())
+			return
+		}
+		reply, err := raftNode.HandleRequestVote(r.Context(), args)
+		if err != nil {
+			writeError(w, http.StatusServiceUnavailable, "Raft unavailable")
+			return
+		}
+		writeJSON(w, http.StatusOK, reply)
+	})
 
-		// POST /raft/append-entries handles incoming heartbeats from the leader
-		r.Post("/raft/append-entries", func(w http.ResponseWriter, r *http.Request) {
-			var args raft.AppendArgs
-			if err := json.NewDecoder(r.Body).Decode(&args); err != nil {
-				writeError(w, http.StatusBadRequest, "bad json: "+err.Error())
-				return
-			}
-			reply, err := raftNode.HandleAppendEntries(r.Context(), args)
-			if err != nil {
-				writeError(w, http.StatusServiceUnavailable, err.Error())
-				return
-			}
-			writeJSON(w, http.StatusOK, reply)
-		})
-	}
+	// POST /raft/append-entries handles incoming heartbeats from the leader
+	r.Post("/raft/append-entries", func(w http.ResponseWriter, r *http.Request) {
+		r.Body = http.MaxBytesReader(w, r.Body, raft.MaxAppendBytes)
+		var args raft.AppendArgs
+		if err := json.NewDecoder(r.Body).Decode(&args); err != nil {
+			writeError(w, http.StatusBadRequest, "bad json: "+err.Error())
+			return
+		}
+		reply, err := raftNode.HandleAppendEntries(r.Context(), args)
+		if err != nil {
+			writeError(w, http.StatusServiceUnavailable, "Raft unavailable")
+			return
+		}
+		writeJSON(w, http.StatusOK, reply)
+	})
 
 	// GET /get?key=foo (Serves reads on both Leader and Read Replicas!)
 	r.Get("/get", func(w http.ResponseWriter, r *http.Request) {
@@ -215,7 +246,7 @@ func NewRouter(kv *KV, raftNode *raft.RaftNode) http.Handler {
 
 	// POST /snapshot (Leader only!)
 	r.Post("/snapshot", func(w http.ResponseWriter, r *http.Request) {
-		if raftNode != nil && !raftNode.IsLeader() {
+		if !raftNode.IsLeader() {
 			writeJSON(w, http.StatusForbidden, map[string]any{
 				"error":  "not leader",
 				"leader": raftNode.LeaderID(),
@@ -225,7 +256,8 @@ func NewRouter(kv *KV, raftNode *raft.RaftNode) http.Handler {
 
 		GlobalMetrics.IncSnapshot()
 		if err := kv.Snapshot(); err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
+			slog.Error("storage operation failed", "error", err)
+			writeError(w, http.StatusInternalServerError, "storage operation failed")
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -236,7 +268,7 @@ func NewRouter(kv *KV, raftNode *raft.RaftNode) http.Handler {
 
 	// POST /config/snapshot sets the interval; {"interval_secs": 0} disables it.
 	r.Post("/config/snapshot", func(w http.ResponseWriter, r *http.Request) {
-		if raftNode != nil && !raftNode.IsLeader() {
+		if !raftNode.IsLeader() {
 			writeJSON(w, http.StatusForbidden, map[string]any{
 				"error":  "not leader",
 				"leader": raftNode.LeaderID(),
@@ -271,122 +303,57 @@ func NewRouter(kv *KV, raftNode *raft.RaftNode) http.Handler {
 		})
 	})
 
-	// POST /set (Mutations only allowed on Leader; Followers return leader address!)
-	r.Post("/set", func(w http.ResponseWriter, r *http.Request) {
-		if raftNode != nil && !raftNode.IsLeader() {
-			writeJSON(w, http.StatusForbidden, map[string]any{
-				"error":  "not leader",
-				"leader": raftNode.LeaderID(),
-			})
-			return
-		}
-
-		GlobalMetrics.IncSet()
-		r.Body = http.MaxBytesReader(w, r.Body, MaxBodyBytes)
-		var req struct {
-			Key string `json:"key"`
-			Val string `json:"val"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeError(w, http.StatusBadRequest, "bad json: "+err.Error())
-			return
-		}
-
-		if err := validateKey(req.Key); err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		if err := validateVal(req.Val); err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-
-		var idx uint64
-		var err error
-		if raftNode != nil {
-			idx, err = raftNode.ReplicateEntry(r.Context(), raft.WALEntry{
-				Op:  raft.OpSet,
-				Key: req.Key,
-				Val: req.Val,
-			})
-		} else {
-			idx, err = kv.Set(req.Key, req.Val)
-		}
-		if err != nil {
-			if err == raft.ErrNotLeader {
-				writeJSON(w, http.StatusForbidden, map[string]any{"error": "not leader", "leader": raftNode.LeaderID()})
+	mutation := func(op raft.OpType) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			r.Body = http.MaxBytesReader(w, r.Body, MaxBodyBytes)
+			var req struct {
+				Key string  `json:"key"`
+				Val *string `json:"val"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				writeError(w, 400, "bad json: "+err.Error())
 				return
 			}
-			if err == raft.ErrNoQuorum {
-				writeError(w, http.StatusServiceUnavailable, err.Error())
+			if err := validateKey(req.Key); err != nil {
+				writeError(w, 400, err.Error())
 				return
 			}
-			writeError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-
-		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":  true,
-			"idx": idx,
-			"key": req.Key,
-			"val": req.Val,
-		})
-	})
-
-	// POST /del (Mutations only allowed on Leader; Followers return leader address!)
-	r.Post("/del", func(w http.ResponseWriter, r *http.Request) {
-		if raftNode != nil && !raftNode.IsLeader() {
-			writeJSON(w, http.StatusForbidden, map[string]any{
-				"error":  "not leader",
-				"leader": raftNode.LeaderID(),
-			})
-			return
-		}
-
-		GlobalMetrics.IncDel()
-		r.Body = http.MaxBytesReader(w, r.Body, MaxBodyBytes)
-		var req struct {
-			Key string `json:"key"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeError(w, http.StatusBadRequest, "bad json: "+err.Error())
-			return
-		}
-
-		if err := validateKey(req.Key); err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-
-		var idx uint64
-		var err error
-		if raftNode != nil {
-			idx, err = raftNode.ReplicateEntry(r.Context(), raft.WALEntry{
-				Op:  raft.OpDel,
-				Key: req.Key,
-			})
-		} else {
-			idx, err = kv.Del(req.Key)
-		}
-		if err != nil {
-			if err == raft.ErrNotLeader {
-				writeJSON(w, http.StatusForbidden, map[string]any{"error": "not leader", "leader": raftNode.LeaderID()})
+			e := raft.WALEntry{Op: op, Key: req.Key}
+			if op == raft.OpSet {
+				GlobalMetrics.IncSet()
+				if req.Val == nil {
+					writeError(w, 400, "missing required field: val")
+					return
+				}
+				if err := validateVal(*req.Val); err != nil {
+					writeError(w, 400, err.Error())
+					return
+				}
+				e.Val = *req.Val
+			} else {
+				GlobalMetrics.IncDel()
+			}
+			idx, err := raftNode.ReplicateEntry(r.Context(), e)
+			if r.Context().Err() != nil {
 				return
 			}
-			if err == raft.ErrNoQuorum {
-				writeError(w, http.StatusServiceUnavailable, err.Error())
+			if err != nil {
+				st := raftNode.Status()
+				if err == raft.ErrNotLeader && st.Role == raft.Follower && st.LeaderID != "" {
+					writeJSON(w, 403, map[string]string{"error": "not leader", "leader": st.LeaderID})
+				} else {
+					writeError(w, 503, "Raft unavailable")
+				}
 				return
 			}
-			writeError(w, http.StatusInternalServerError, err.Error())
-			return
+			resp := map[string]any{"ok": true, "idx": idx, "key": e.Key}
+			if op == raft.OpSet {
+				resp["val"] = e.Val
+			}
+			writeJSON(w, 200, resp)
 		}
-
-		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":  true,
-			"idx": idx,
-			"key": req.Key,
-		})
-	})
-
+	}
+	r.Post("/set", mutation(raft.OpSet))
+	r.Post("/del", mutation(raft.OpDel))
 	return r
 }

@@ -15,17 +15,17 @@ var (
 	ErrNoQuorum = errors.New("raft: quorum unavailable")
 )
 
-// RaftNodeState is the role a node currently plays in the cluster.
-type RaftNodeState int
+// Role is the role a node currently plays in the cluster.
+type Role int
 
 const (
-	Follower RaftNodeState = iota
+	Follower Role = iota
 	Candidate
 	Leader
 )
 
 // String implements fmt.Stringer for logging.
-func (s RaftNodeState) String() string {
+func (s Role) String() string {
 	switch s {
 	case Follower:
 		return "Follower"
@@ -38,9 +38,9 @@ func (s RaftNodeState) String() string {
 	}
 }
 
-// RaftConfig holds a node's identity and timing parameters. Election timeouts
+// Config holds a node's identity and timing parameters. Election timeouts
 // are spread across a range so followers do not all campaign at the same time.
-type RaftConfig struct {
+type Config struct {
 	ID                string
 	Peers             []string
 	ElectionMaxTime   time.Duration
@@ -50,9 +50,9 @@ type RaftConfig struct {
 	Log               *slog.Logger
 }
 
-// DefaultRaftConfig returns a RaftConfig with local-demo timings.
-func DefaultRaftConfig(id string, peers []string) *RaftConfig {
-	return &RaftConfig{
+// DefaultConfig returns a Config with local-demo timings.
+func DefaultConfig(id string, peers []string) *Config {
+	return &Config{
 		ID:                id,
 		Peers:             peers,
 		ElectionMaxTime:   500 * time.Millisecond,
@@ -129,10 +129,12 @@ type WALEntry struct {
 	Val  string
 }
 
+// Node is a Raft consensus participant that replicates log entries and
+// applies committed commands to a PersistentStore.
 // serial orders term, vote, log and commit changes. Always take it before
 // mu. Drop mu during storage I/O so status, heartbeats and apply can progress.
-type RaftNode struct {
-	Config     *RaftConfig
+type Node struct {
+	Config     *Config
 	membership Membership
 	store      PersistentStore
 	transport  NodeTransport
@@ -142,7 +144,7 @@ type RaftNode struct {
 	mu                   sync.Mutex
 	running              bool
 	draining             bool
-	state                RaftNodeState
+	state                Role
 	currTerm             uint64
 	votedFor, leaderID   string
 	lastContact          time.Time
@@ -171,9 +173,10 @@ type proposal struct {
 	assigned chan uint64
 }
 
-type RaftStatus struct {
+// Status is a point-in-time snapshot of a Raft node's state.
+type Status struct {
 	ID                                                string
-	Role                                              RaftNodeState
+	Role                                              Role
 	Term                                              uint64
 	LeaderID                                          string
 	Peers                                             []string

@@ -32,7 +32,7 @@ func lockWAL(f *os.File) error {
 	return nil
 }
 
-func OpenWal(path string) (*WAL, error) {
+func OpenWAL(path string) (*WAL, error) {
 	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return nil, err

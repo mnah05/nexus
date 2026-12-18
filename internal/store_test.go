@@ -8,7 +8,7 @@ import (
 )
 
 func TestStoreGetSet(t *testing.T) {
-	s := NewMap[string]()
+	s := NewStore[string]()
 	s.Set("foo", "bar")
 
 	v, ok := s.Get("foo")
@@ -22,7 +22,7 @@ func TestStoreGetSet(t *testing.T) {
 }
 
 func TestStoreSetOverwrite(t *testing.T) {
-	s := NewMap[int]()
+	s := NewStore[int]()
 	s.Set("k", 1)
 	s.Set("k", 2)
 
@@ -33,7 +33,7 @@ func TestStoreSetOverwrite(t *testing.T) {
 }
 
 func TestStoreDel(t *testing.T) {
-	s := NewMap[int]()
+	s := NewStore[int]()
 	s.Set("k", 42)
 
 	s.Del("k")
@@ -45,7 +45,7 @@ func TestStoreDel(t *testing.T) {
 }
 
 func TestStoreConcurrent(t *testing.T) {
-	s := NewMap[int]()
+	s := NewStore[int]()
 	var wg sync.WaitGroup
 
 	for i := 0; i < 8; i++ {
@@ -73,13 +73,13 @@ func TestStoreConcurrent(t *testing.T) {
 }
 
 func TestStoreGenericTypes(t *testing.T) {
-	strStore := NewMap[string]()
+	strStore := NewStore[string]()
 	strStore.Set("name", "nexus")
 	if v, _ := strStore.Get("name"); v != "nexus" {
 		t.Fatalf("string store mismatch: %v", v)
 	}
 
-	structStore := NewMap[struct{ count int }]()
+	structStore := NewStore[struct{ count int }]()
 	structStore.Set("s", struct{ count int }{count: 7})
 	if v, _ := structStore.Get("s"); v.count != 7 {
 		t.Fatalf("struct store mismatch: %v", v.count)
@@ -90,7 +90,7 @@ func TestSnapshotGenericTypes(t *testing.T) {
 	tmpDir := t.TempDir()
 
 	// Test Store[int] snapshot
-	intStore := NewMap[int]()
+	intStore := NewStore[int]()
 	intStore.Set("apples", 42)
 	intStore.Set("oranges", 99)
 
@@ -121,7 +121,7 @@ func TestSnapshotGenericTypes(t *testing.T) {
 		Price int    `json:"price"`
 	}
 
-	itemStore := NewMap[Item]()
+	itemStore := NewStore[Item]()
 	itemStore.Set("book", Item{Name: "Go Programming", Price: 30})
 
 	itemSnapPath := filepath.Join(tmpDir, "item_store.snap")
