@@ -82,6 +82,7 @@ func (n *Node) failLocked(err error) error {
 	return err
 }
 
+// Ready reports whether the node has not been stopped or failed.
 func (n *Node) Ready() bool { return n.ctx.Err() == nil }
 
 func (n *Node) termAt(index uint64) uint64 {
@@ -218,12 +219,14 @@ func (n *Node) waitApplied(ctx context.Context, index, term uint64) error {
 	}
 }
 
+// Drain rejects new client proposals while allowing in-flight shutdown to proceed.
 func (n *Node) Drain() {
 	n.mu.Lock()
 	n.draining = true
 	n.mu.Unlock()
 }
 
+// Close stops all background loops, waits for in-flight RPCs, and closes storage.
 func (n *Node) Close() {
 	n.mu.Lock()
 	n.cancel()

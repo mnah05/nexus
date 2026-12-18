@@ -1,3 +1,6 @@
+// Package internal implements the Nexus KV service, WAL, snapshots, HTTP API,
+// metrics, and offline migration helpers. It does not implement Raft consensus
+// itself (see internal/raft).
 package internal
 
 import (
@@ -130,7 +133,10 @@ func (kv *KV) ApplyRaft(op string, idx, term uint64, key, val string) error {
 	return nil
 }
 
+// LastIdx returns the highest WAL index applied to the KV store.
 func (kv *KV) LastIdx() uint64  { kv.mu.Lock(); defer kv.mu.Unlock(); return kv.lastIdx }
+
+// LastTerm returns the Raft term of the last entry applied to the KV store.
 func (kv *KV) LastTerm() uint64 { kv.mu.Lock(); defer kv.mu.Unlock(); return kv.lastTerm }
 
 // Snapshot persists the store to disk without blocking concurrent writes.

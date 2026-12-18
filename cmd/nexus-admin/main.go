@@ -1,4 +1,6 @@
-// Command nexus-admin performs preflight checks and offline migrations.
+// Command nexus-admin performs preflight deployment checks, offline legacy
+// upgrades, and HTTP data migrations. It does not run a live Raft node or
+// serve client traffic.
 package main
 
 import (

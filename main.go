@@ -1,3 +1,6 @@
+// Command nexus-server runs a Nexus key-value and Raft consensus node.
+// It handles configuration, recovery, HTTP serving, and graceful shutdown,
+// delegating storage and consensus to internal packages.
 package main
 
 import (

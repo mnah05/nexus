@@ -8,6 +8,7 @@ import (
 	"time"
 )
 
+// Run starts the node's background election, proposal, and commit loops.
 func (n *Node) Run() {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -201,10 +202,16 @@ func (n *Node) advanceLocked() {
 	}
 }
 
-func (n *Node) IsLeader() bool   { return n.Status().Role == Leader }
-func (n *Node) LeaderID() string { return n.Status().LeaderID }
-func (n *Node) Term() uint64     { return n.Status().Term }
+// IsLeader reports whether this node currently believes it is the leader.
+func (n *Node) IsLeader() bool { return n.Status().Role == Leader }
 
+// LeaderID returns the ID of the current leader, or empty string if unknown.
+func (n *Node) LeaderID() string { return n.Status().LeaderID }
+
+// Term returns the node's current Raft term.
+func (n *Node) Term() uint64 { return n.Status().Term }
+
+// Status returns a point-in-time snapshot of the node's consensus state.
 func (n *Node) Status() Status {
 	n.mu.Lock()
 	defer n.mu.Unlock()

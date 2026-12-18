@@ -1,3 +1,6 @@
+// Package raft implements leader election, log replication, and durable state
+// storage for Nexus. It does not interpret key-value payloads or serve HTTP
+// directly.
 package raft
 
 import (
@@ -19,8 +22,11 @@ var (
 type Role int
 
 const (
+	// Follower passively replicates entries from the current leader.
 	Follower Role = iota
+	// Candidate is actively campaigning for votes in a new term.
 	Candidate
+	// Leader accepts client writes and replicates them to a majority.
 	Leader
 )
 

@@ -14,6 +14,7 @@ import (
 	"syscall"
 )
 
+// FormatVersion is the current on-disk Raft metadata format version.
 const FormatVersion = 1
 
 // HardState is replaced atomically. The log is synced before CommitIndex advances.

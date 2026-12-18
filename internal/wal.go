@@ -13,6 +13,7 @@ import (
 // ErrClosed is returned when an operation is attempted on a closed WAL.
 var ErrClosed = errors.New("wal: closed")
 
+// WAL is an append-only, fsynced CSV write-ahead log for KV mutations.
 type WAL struct {
 	mu         sync.Mutex
 	path       string
@@ -32,6 +33,8 @@ func lockWAL(f *os.File) error {
 	return nil
 }
 
+// OpenWAL opens or creates the WAL at path, acquires an exclusive file lock,
+// and scans existing records to initialize the next expected index.
 func OpenWAL(path string) (*WAL, error) {
 	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {

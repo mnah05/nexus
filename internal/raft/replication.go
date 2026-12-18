@@ -90,6 +90,7 @@ func (n *Node) commitLoop() {
 
 var errMembership = errors.New("raft: wrong cluster or sender")
 
+// HandleRequestVote processes an incoming RequestVote RPC from a candidate.
 func (n *Node) HandleRequestVote(ctx context.Context, a RequestArgs) (RequestReply, error) {
 	if !n.membership.accepts(a.CandidateID, a.ClusterID) {
 		return RequestReply{}, errMembership
@@ -123,6 +124,8 @@ func (n *Node) HandleRequestVote(ctx context.Context, a RequestArgs) (RequestRep
 	return r, nil
 }
 
+// HandleAppendEntries processes an incoming AppendEntries heartbeat or log
+// replication RPC from the leader.
 func (n *Node) HandleAppendEntries(ctx context.Context, a AppendArgs) (AppendReply, error) {
 	if !n.membership.accepts(a.LeaderID, a.ClusterID) {
 		return AppendReply{}, errMembership
