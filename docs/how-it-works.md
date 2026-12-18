@@ -4,11 +4,11 @@ Every client `SET` and `DEL`—as well as each new leader's election `NOOP`—fo
 
 ## Write path
 
-1. **Leadership check and proposal:** When you send `POST /set` for `color=blue`, the [HTTP handler](../internal/http.go) validates the JSON and calls [ReplicateEntry](../internal/raft/replication.go). A follower returns HTTP 403 with its known leader address (or HTTP 503 if no leader is currently known).
-2. **Local Raft append:** The proposal loop rechecks the term and assigns the next index under the state mutex. A separate lock serializes storage updates. The state mutex is free during log writes, syncs and peer calls.
-3. **Replication and quorum commit:** Each peer has a dedicated replication worker. Once a majority of configured voters acknowledges the matching proposal (or immediately for a one-voter node), the leader rechecks leadership and term, persists and `fsync`s `commitIndex` strictly before waking the apply loop.
-4. **Dedicated apply loop:** A single [applyLoop](../internal/raft/persistence.go) goroutine reads committed entries in index order without holding the Raft mutex and calls [KV.ApplyRaft](../internal/kv.go). `ApplyRaft` writes and `fsync`s `(op, idx, term, key, val)` to the KV WAL, then updates the in-memory map (or advances only the `(LastIdx, LastTerm)` watermark for `NOOP`).
-5. **Client response and disconnect:** The leader returns the committed index only after local `ApplyRaft` succeeds. If the client's HTTP context cancels mid-proposal, the handler returns immediately without canceling or rolling back the in-flight Raft proposal—callers must treat timeouts and disconnects as indeterminate.
+1. The [HTTP handler](../internal/http.go) validates `POST /set` for `color=blue` and calls [Submit](../internal/raft/entries.go). A follower returns `ErrNotLeader`. HTTP clients receive 403 with a known leader address or 503 if no leader is known.
+2. The leader checks its role and term again when the commit worker accepts the command. It assigns the next index, syncs the Raft entry, registers a waiter for that index and calls `replicate`.
+3. `replicate` sends one batch per idle peer without holding the state mutex. A missing prefix triggers a retry for that peer. `advanceCommit` includes the leader in the majority and only advances directly to entries from the leader’s current term. The election `NOOP` can commit pending older entries without another client write.
+4. After `persist` syncs the new commit index, [apply](../internal/raft/persistence.go) calls [KV.ApplyRaft](../internal/kv.go) in order, outside the Raft mutex. KV syncs the WAL before updating the map. A `NOOP` advances only the applied watermark.
+5. The waiter receives the index after local application. A client can cancel while waiting for admission or a result. Once persistence starts, the command can still commit after a disconnect, so its outcome is uncertain to that client.
 
 Reads (`GET /get`, `GET /list`) read the receiving node's in-memory map directly, so a follower can return stale data. A follower that missed entries catches up via [heartbeat repair](raft.md) even when clients are idle.
 

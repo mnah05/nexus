@@ -4,6 +4,8 @@
 
 ## Verification record
 
+See the [slim Raft inventory and verification](docs/slim-raft.md) for the follow-up refactor, code counts and failover checks.
+
 - Baseline on 2026-12-18 passed the build, uncached tests, race detector, vet and whitespace checks.
 - Rechecking the reorganized Raft code exposed failures in self-sender rejection, cancellation and heartbeats during commit sync, large-entry catch-up, masked KV WAL corruption and legacy CRLF export. The [Raft regression tests](internal/raft/boundaries_test.go) and [recovery tests](internal/raft_recovery_test.go) now exercise these cases.
 - `make smoke` runs the [process test](scripts/smoke.py) against isolated 1-, 3-, 5- and 7-voter clusters. It verifies convergence, leader replacement where possible, snapshot recovery and restore from matched backup copies. Multi-voter tests also reject restart without peers and compare the files before and after refusal. The [migration tests](cmd/nexus-admin/main_test.go) use temporary data.
@@ -29,10 +31,10 @@ Every client `SET` and `DEL`—along with leader-originated `NOOP` entries—mus
 ```text
 Client (SET / DEL) or New Leader (NOOP)
   ↓
-Raft             ReplicateEntry assigns (index, term) under lock, persists locally,
-                 and replicates to peers without holding the Raft state mutex
+Raft             Submit or startElection assigns (index, term) under lock.
+                 persist syncs locally. replicate sends RPCs without holding mu.
   ↓
-Commit           Majority acknowledges; leader persists and fsyncs commitIndex
+Commit           A majority acknowledges a current-term entry. The leader syncs commitIndex.
   ↓
 Apply loop       Dedicated apply goroutine wakes and applies committed entries in index order
   ↓
@@ -112,7 +114,7 @@ Files include [main.go](main.go), [core.go](internal/raft/core.go), [persistence
 
 ### 3. Use one majority calculation, lock-safe concurrency, and leader `NOOP`
 
-Files include [election.go](internal/raft/election.go), [replication.go](internal/raft/replication.go), [core.go](internal/raft/core.go), [persistence.go](internal/raft/persistence.go), and [transport.go](internal/raft/transport.go).
+Files include [election.go](internal/raft/election.go), [entries.go](internal/raft/entries.go), [core.go](internal/raft/core.go), [persistence.go](internal/raft/persistence.go), and [transport.go](internal/raft/transport.go).
 
 The current implementation already counts a self-vote, handles zero peers, and counts the leader's own append. Preserve these behaviors, centralize the majority calculation, and eliminate mutex contention across I/O and application.
 
@@ -132,9 +134,9 @@ The current implementation already counts a self-vote, handles zero peers, and c
 
 ### 4. Remove all client write bypasses and standardize `ApplyRaft`
 
-Files include [http.go](internal/http.go), [core.go](internal/raft/core.go), [election.go](internal/raft/election.go), [replication.go](internal/raft/replication.go), [kv.go](internal/kv.go), and [wal.go](internal/wal.go).
+Files include [http.go](internal/http.go), [core.go](internal/raft/core.go), [election.go](internal/raft/election.go), [entries.go](internal/raft/entries.go), [kv.go](internal/kv.go), and [wal.go](internal/wal.go).
 
-* [x] Require a live Raft dependency in `NewRouter`. Register Raft routes unconditionally. Route both `POST /set` and `POST /del` through `ReplicateEntry(r.Context(), ...)` after input validation. Remove all nil-node fallback branches.
+* [x] Require a live Raft dependency in `NewRouter`. Register Raft routes unconditionally. Route both `POST /set` and `POST /del` through `Submit(r.Context(), ...)` after input validation. Remove all nil-node fallback branches.
 * [x] Preserve HTTP 403 with the leader hint for a known follower and HTTP 503 for unavailable consensus or no quorum. Define 503 for election windows with no known leader. Recheck errors returned during replication even if the initial leader check passed.
 * [x] Handle HTTP client disconnects cleanly: if `r.Context().Done()` fires while awaiting quorum or local application, stop waiting and return from the HTTP handler without attempting to cancel or roll back the Raft proposal.
 * [x] Standardize `ApplyRaft` on `ApplyStore` with a `uint64` term and make it mandatory:
@@ -144,7 +146,7 @@ ApplyRaft(op string, idx uint64, term uint64, key, val string) error
 ```
 
 
-Keep recovery-specific methods on `PersistentStore`. Update all test doubles and remove the runtime type assertion and `Set`/`Del` fallback in `RaftNode.apply`.
+Keep recovery-specific methods on `PersistentStore`. Update all test doubles and remove the runtime type assertion and `Set`/`Del` fallback in `Node.apply`.
 * [x] Require a real application store on the production path. Never silently skip committed application. Use an explicit test double for election-only tests.
 * [x] Remove `KV.Set()`, `KV.Del()`, and the local-index `WAL.Append()` after migrating their callers. Keep Raft storage's own append operation. Keep low-level map methods strictly internal for application and recovery.
 * [x] Retain `NextIdx()`, `LastIdx()`, and `SetNextIdx()`, and track `LastTerm()` (as `uint64`) alongside `LastIdx()` for applied progress and cross-log restart validation. Only Raft allocates new operation indices and terms.

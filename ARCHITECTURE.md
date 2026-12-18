@@ -16,11 +16,11 @@ Nexus is a distributed, persistent key-value store backed by Raft consensus, a w
 
 - **Write (`POST /set`, `POST /del`)**:
   1. `internal/http.go` (`handleMutation`) decodes and validates `key`/`val`.
-  2. `raft.Node.ReplicateEntry` submits a proposal to `proposalLoop` on the leader.
-  3. `replicator` workers send `AppendEntries` RPCs over HTTP to `/raft/append-entries` on peers.
-  4. Once a majority acknowledges, `advanceCommitLocked` persists `HardState` before publishing the new `commitIndex`.
-  5. `applyLoop` calls `KV.ApplyRaft`, which appends and fsyncs the KV `WAL` before updating the in-memory `Store`.
-  6. `waitApplied` unblocks the HTTP handler, which returns `200 OK` with `idx`.
+  2. `raft.Node.Submit` checks leadership, appends the command durably, and registers a waiter for its index.
+  3. `replicate` sends `AppendEntries` over HTTP to `/raft/append-entries` on each idle peer. Empty batches are heartbeats.
+  4. `advanceCommit` finds the highest index held by a majority. For an entry from the current term, `persist` syncs the commit index before publishing it.
+  5. `apply` calls `KV.ApplyRaft` in index order. The KV syncs its WAL before updating the map.
+  6. The waiter for that index receives the result and the handler returns `200 OK` with `idx`.
 - **Read (`GET /get`, `GET /list`)**:
   - Served directly from the local node's in-memory `Store` (works on both leader and followers).
 - **Snapshot (`POST /snapshot` or periodic timer)**:
@@ -30,6 +30,6 @@ Nexus is a distributed, persistent key-value store backed by Raft consensus, a w
 
 - **Add or change an HTTP endpoint**: `internal/http.go`
 - **Change KV durability, WAL format, or snapshotting**: `internal/kv.go`, `internal/wal.go`, `internal/snapshot.go`
-- **Change Raft election, replication, or commit rules**: `internal/raft/election.go`, `internal/raft/replication.go`, `internal/raft/persistence.go`
+- **Change Raft election, replication, or commit rules**: `internal/raft/election.go`, `internal/raft/entries.go`, `internal/raft/persistence.go`
 - **Change Raft on-disk format or peer HTTP RPCs**: `internal/raft/storage.go`, `internal/raft/transport.go`
 - **Change CLI flags, env vars, or startup checks**: `main.go`, `internal/raft/membership.go`

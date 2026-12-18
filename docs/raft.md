@@ -1,8 +1,16 @@
 # Raft code map
 
-[core.go](../internal/raft/core.go) defines roles and RPC messages. [membership.go](../internal/raft/membership.go) validates the fixed odd voter set and computes its digest. [election.go](../internal/raft/election.go) implements elections and voting. [replication.go](../internal/raft/replication.go) separates local proposals from peer RPCs and gives each peer its own heartbeat and repair worker. [persistence.go](../internal/raft/persistence.go) defines the application and recovery interfaces.
+[core.go](../internal/raft/core.go) holds one `Node` for all three roles. [membership.go](../internal/raft/membership.go) validates the fixed voter set. [node.go](../internal/raft/node.go) starts and stops the node and reports its status.
 
-[transport.go](../internal/raft/transport.go) sends vote and append requests. The [HTTP router](../internal/http.go) dispatches them to the receiving node. See the [cluster guide](raft-election.md) to observe elections locally.
+| Source | What to follow |
+| --- | --- |
+| [election.go](../internal/raft/election.go) | `run` checks election and heartbeat deadlines. `startElection` persists the self-vote and appends one current-term `NOOP` on victory. `RequestVote` checks term, vote and log freshness. |
+| [entries.go](../internal/raft/entries.go) | `Submit` handles clients. `replicate` uses `AppendEntries` for heartbeats and data. `advanceCommit` checks the majority and term. |
+| [persistence.go](../internal/raft/persistence.go) | `persist` orders log and metadata writes. `apply` delivers committed commands to KV and completes indexed waiters, including startup replay. |
+| [storage.go](../internal/raft/storage.go) | `load` opens and validates the metadata and log before `OpenNode` checks the KV history. |
+| [transport.go](../internal/raft/transport.go) and [HTTP router](../internal/http.go) | Send and receive the two RPC pairs over HTTP. |
+
+See the [cluster guide](raft-election.md) to observe elections locally and the [refactor inventory](slim-raft.md) for the original declarations and checks.
 
 ## Restart and recovery
 
@@ -18,7 +26,7 @@ For a node using `n1.wal`, keep these four files together on persistent storage 
 ### Durability and cross-log validation
 
 - **Atomic POSIX durability:** Metadata updates (`n1.wal.raft`), KV snapshots (`n1.wal.snap`), and KV WAL compaction write to a temporary file in the target directory, `fsync` the temp file, `os.Rename` into place, and `fsync` the parent directory.
-- **Commit before apply:** The leader persists and `fsync`s `commitIndex` strictly *before* waking [applyLoop](../internal/raft/persistence.go) to call `KV.ApplyRaft`. On `commitIndex` persistence failure or `ApplyRaft` failure, the node fails closed (`/healthz` and `/readyz` return HTTP 503).
+- **Commit before apply:** The leader persists and `fsync`s `commitIndex` strictly *before* waking [apply](../internal/raft/persistence.go) to call `KV.ApplyRaft`. On `commitIndex` persistence failure or `ApplyRaft` failure, the node fails closed (`/healthz` and `/readyz` return HTTP 503).
 - **Unbounded Raft log vs. compacted KV WAL:** KV snapshots compact only the KV WAL. Raft log truncation and `InstallSnapshot` are deferred so the Raft log entry at `appliedIdx` remains available for startup validation.
 - **Startup cross-log checks:** [OpenNode](../internal/raft/persistence.go) enforces `appliedIdx <= commitIndex <= lastRaftLogIndex` and verifies that KV's `(appliedIdx, appliedTerm)` matches the Raft log entry at `appliedIdx` before starting timers or serving HTTP. It also compares the snapshot and each retained KV WAL record with the corresponding Raft history. Mismatched KV and Raft timelines, missing history, checksum errors, or changed membership refuse startup and leave files untouched.
 - **Pending entries and uncertainty:** A proposal can remain pending if quorum is lost or a client disconnects mid-request. On failover, the new leader immediately appends a `NOOP` in its current term so prior-term entries commit as soon as a majority acknowledges the `NOOP`. Followers catch up via heartbeat repair even while clients are idle.

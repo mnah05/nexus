@@ -11,8 +11,8 @@ The [chi router](../internal/http.go) validates requests, checks leadership, and
 | `GET` | `/`, `/static/*` | [Embedded dashboard](../web/embed.go) | 404 for a missing asset |
 | `GET` | `/get?key=k` | `kv.Get` | 400 invalid key, 404 when missing |
 | `GET` | `/list` | `kv.List` | — |
-| `POST` | `/set` | `raftNode.ReplicateEntry` (`OpSet`) | 400 invalid input, 403 follower with leader hint, 503 unavailable / no quorum |
-| `POST` | `/del` | `raftNode.ReplicateEntry` (`OpDel`) | 400 invalid input, 403 follower with leader hint, 503 unavailable / no quorum |
+| `POST` | `/set` | `raftNode.Submit` (`OpSet`) | 400 invalid input, 403 follower with leader hint, 503 unavailable / no quorum |
+| `POST` | `/del` | `raftNode.Submit` (`OpDel`) | 400 invalid input, 403 follower with leader hint, 503 unavailable / no quorum |
 | `POST` | `/snapshot` | `kv.Snapshot` | 403 follower, 500 snapshot failure |
 | `POST` | `/config/snapshot` | `kv.SetTiming` | 400 invalid or missing interval, 403 follower |
 | `GET` | `/raft/status` | `raftNode.Status()` snapshot | — |
