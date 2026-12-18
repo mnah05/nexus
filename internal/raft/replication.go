@@ -17,8 +17,16 @@ func (n *Node) termAt(index uint64) uint64 {
 	return n.log[index-1].Term
 }
 
-// AppendEntries handles incoming replication requests
-// and heartbeats from the leader.
+// AppendEntries handles incoming replication requests and heartbeats from the leader.
+//
+// A single RPC serves three purposes depending on what the leader sends:
+//  1. Heartbeat (len(args.Entries) == 0): resets the election timer so the follower
+//     does not start an election.
+//  2. Log replication (len(args.Entries) > 0): verifies log consistency at PrevLogIndex,
+//     replaces any conflicting uncommitted suffix, and appends new entries to n.log.
+//  3. Commit & apply (args.LeaderCommit > n.commitIndex): advances n.commitIndex and
+//     applies newly committed entries to the KV store (can happen during a heartbeat
+//     or a subsequent replication RPC).
 func (n *Node) AppendEntries(args AppendArgs) (AppendReply, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -37,41 +45,46 @@ func (n *Node) AppendEntries(args AppendArgs) (AppendReply, error) {
 		return reply, n.ctx.Err()
 	}
 
-	// Reject requests from unknown nodes.
+	// Reject requests from unknown nodes or ourselves.
 	if args.ClusterID != n.clusterID ||
 		!n.isMember(args.LeaderID) ||
 		args.LeaderID == n.id {
 		return reply, fmt.Errorf("invalid leader")
 	}
 
-	// Reject requests from an outdated leader.
+	// Case 1: Stale leader. Reject with Success=false so the sender steps down.
 	if args.Term < n.currTerm {
 		return reply, nil
 	}
 
-	// Recognize the leader and step down if necessary.
+	// Case 2: Valid leader (higher term, or same term while we were Candidate/Leader).
+	// Step down to Follower and record the new term before resetting the timer.
 	if args.Term > n.currTerm || n.role != Follower {
 		if err := n.becomeFollower(args.Term); err != nil {
 			return reply, err
 		}
 	}
 
+	// Heartbeat effect: recognizing the current leader resets our election deadline,
+	// even if the log check below fails or args.Entries is empty.
 	n.leaderID = args.LeaderID
 	n.resetElectionTimer()
 
 	reply.Term = n.currTerm
 
-	// The follower must contain the preceding entry.
+	// Case 3: Log consistency check failed (follower is missing PrevLogIndex or has
+	// a different term there). Return Success=false so the leader backs up nextIndex.
 	if args.PrevLogIndex > n.lastLogIndex() {
 		return reply, nil
 	}
 
-	// The preceding entry must have the same term.
 	if n.termAt(args.PrevLogIndex) != args.PrevLogTerm {
 		return reply, nil
 	}
 
 	// Validate incoming entries before modifying our log.
+	// Note: for pure heartbeats (len(args.Entries) == 0), this loop and the
+	// conflict/append loop below are skipped completely.
 	previousTerm := args.PrevLogTerm
 
 	for i, entry := range args.Entries {
@@ -95,7 +108,10 @@ func (n *Node) AppendEntries(args AppendArgs) (AppendReply, error) {
 
 	changed := false
 
-	// Find conflicting entries and replace the conflicting suffix.
+	// Case 4: Log replication (skipped on empty heartbeats).
+	// Walk incoming entries: skip matching ones, truncate any conflicting
+	// uncommitted suffix, and append the remaining entries from the leader.
+	// Entries written here are only in n.log; they are not applied to the store yet.
 	for i, entry := range args.Entries {
 		index := entry.Idx
 
@@ -103,8 +119,7 @@ func (n *Node) AppendEntries(args AppendArgs) (AppendReply, error) {
 			existing := n.log[index-1]
 
 			if existing.Term == entry.Term {
-				// Identical index and term must identify
-				// the same command.
+				// Identical index and term must identify the same command.
 				if existing != entry {
 					return reply, fmt.Errorf("log identity conflict")
 				}
@@ -129,7 +144,9 @@ func (n *Node) AppendEntries(args AppendArgs) (AppendReply, error) {
 		break
 	}
 
-	// Only commit entries covered by this AppendEntries request.
+	// Case 5: Commit advancement (runs on both heartbeats and replication RPCs).
+	// Once a majority has replicated an entry, the leader raises args.LeaderCommit.
+	// Cap at lastMatched because entries past this RPC's verified prefix may be stale.
 	lastMatched := args.PrevLogIndex + uint64(len(args.Entries))
 
 	if args.LeaderCommit > n.commitIndex {
@@ -145,7 +162,7 @@ func (n *Node) AppendEntries(args AppendArgs) (AppendReply, error) {
 		}
 	}
 
-	// Persist both log changes and commit index before replying.
+	// Persist both log changes and commitIndex before replying Success=true.
 	if changed {
 		if err := n.persist(); err != nil {
 			n.failLocked(err)
@@ -153,7 +170,8 @@ func (n *Node) AppendEntries(args AppendArgs) (AppendReply, error) {
 		}
 	}
 
-	// Execute committed commands in order.
+	// Case 6: Apply newly committed entries (n.lastApplied < n.commitIndex)
+	// in index order to the KV store.
 	if err := n.applyCommitted(); err != nil {
 		n.failLocked(err)
 		return reply, err
