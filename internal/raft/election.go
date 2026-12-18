@@ -60,7 +60,7 @@ func (n *Node) startElection(timeout time.Duration) {
 	n.currentTerm++
 	n.role, n.leaderID, n.votedFor = Candidate, "", n.membership.ID
 	n.lastContact = time.Now()
-	if n.saveLocked(n.commitIndex) != nil {
+	if n.persist(n.commitIndex) != nil {
 		return
 	}
 
@@ -141,7 +141,7 @@ func (n *Node) RequestVote(ctx context.Context, a VoteArgs) (VoteReply, error) {
 	// Persist the vote to HardState before granting it so a restart cannot double-vote.
 	if n.votedFor == "" {
 		n.votedFor = a.CandidateID
-		if err := n.saveLocked(n.commitIndex); err != nil {
+		if err := n.persist(n.commitIndex); err != nil {
 			return r, err
 		}
 	}

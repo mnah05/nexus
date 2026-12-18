@@ -42,7 +42,7 @@ func OpenNode(ctx context.Context, id string, peers []string, kv PersistentStore
 	if applied == 0 && (len(data) != 0 || term != 0) {
 		return nil, errors.New("raft: invalid empty watermark")
 	}
-	disk, h, entries, err := openStorage(path, m, applied)
+	disk, h, entries, err := load(path, m, applied)
 	if err != nil {
 		return nil, err
 	}
@@ -125,19 +125,6 @@ func (n *Node) Term() uint64 { return n.Status().Term }
 // Ready reports whether the node has not been stopped or failed.
 func (n *Node) Ready() bool { return n.ctx.Err() == nil }
 
-// All durable transitions below require serial and mu. Publish the new
-// commit point only after the file and containing directory have synced.
-func (n *Node) saveLocked(commit uint64) error {
-	h := HardState{Version: FormatVersion, NodeID: n.membership.ID, Voters: n.membership.Voters, CurrentTerm: n.currentTerm, VotedFor: n.votedFor, CommitIndex: commit}
-	n.mu.Unlock()
-	err := n.storage.SaveHardState(h)
-	n.mu.Lock()
-	if err != nil {
-		return n.failLocked(err)
-	}
-	return n.ctx.Err()
-}
-
 // observeTermLocked [ALL ROLES -> FOLLOWER] steps down to Follower, clears
 // votedFor/leaderID, and persists HardState whenever a higher term is seen.
 func (n *Node) observeTermLocked(term uint64) error {
@@ -149,24 +136,38 @@ func (n *Node) observeTermLocked(term uint64) error {
 	}
 	n.currentTerm, n.votedFor, n.leaderID, n.role = term, "", "", Follower
 	n.notifyLocked()
-	return n.saveLocked(n.commitIndex)
+	return n.persist(n.commitIndex)
 }
 
-// appendLocked [LEADER or FOLLOWER] truncates any conflicting suffix from
-// first onward and appends+fsyncs entries to .log, then updates logEntries.
-func (n *Node) appendLocked(entries []Entry) error {
-	first := entries[0].Idx
-	if first <= n.commitIndex {
-		return errors.New("raft: cannot overwrite committed entries")
+// persist syncs a changed log suffix before metadata and publishes only durable progress.
+func (n *Node) persist(commit uint64, entries ...Entry) error {
+	// Caller holds serial and mu. Only serial stays held during disk I/O.
+	last := n.lastIndex()
+	first := last + 1
+	if len(entries) > 0 {
+		first = entries[0].Idx
+		if first <= n.commitIndex || first > last+1 {
+			return errors.New("raft: invalid suffix replacement")
+		}
+		last = entries[len(entries)-1].Idx
 	}
+	if commit < n.commitIndex || commit > last {
+		return errors.New("raft: invalid commit index")
+	}
+	h := HardState{Version: FormatVersion, NodeID: n.membership.ID, Voters: n.membership.Voters, CurrentTerm: n.currentTerm, VotedFor: n.votedFor, CommitIndex: commit}
 	replace := first <= n.lastIndex()
+	// Term and vote updates are persisted separately before any append in that term.
+	metadata := len(entries) == 0 || commit != n.commitIndex
 	n.mu.Unlock()
 	var err error
 	if replace {
 		err = n.storage.TruncateFrom(first)
 	}
-	if err == nil {
+	if err == nil && len(entries) > 0 {
 		err = n.storage.Append(entries)
+	}
+	if err == nil && metadata {
+		err = n.storage.SaveHardState(h)
 	}
 	n.mu.Lock()
 	if err != nil {
@@ -179,21 +180,10 @@ func (n *Node) appendLocked(entries []Entry) error {
 		clear(n.log[first:])
 	}
 	n.log = append(n.log[:first], entries...)
-	return nil
-}
-
-// commitLocked [LEADER or FOLLOWER] advances commitIndex after persisting it
-// to HardState, then wakes applyLoop. A leader also wakes peer replicators so
-// followers learn the new LeaderCommit on the next AppendEntries.
-func (n *Node) commitLocked(index uint64) error {
-	if index <= n.commitIndex {
-		return nil
+	if commit > n.commitIndex {
+		n.commitIndex = commit
+		signal(n.applyWake)
 	}
-	if err := n.saveLocked(index); err != nil {
-		return err
-	}
-	n.commitIndex = index
-	signal(n.applyWake)
 	if n.role == Leader {
 		for _, wake := range n.wake {
 			signal(wake)

@@ -114,11 +114,8 @@ func (n *Node) appendLeaderLocked(entries []Entry) bool {
 	for i := range entries {
 		entries[i].Idx = base + uint64(i) + 1
 	}
-	if n.appendLocked(entries) != nil {
+	if n.persist(n.commitIndex, entries...) != nil {
 		return false
-	}
-	for _, wake := range n.wake {
-		signal(wake)
 	}
 	n.advanceCommitLocked()
 	return true
@@ -134,7 +131,7 @@ func (n *Node) advanceCommitLocked() {
 	index := matches[len(matches)-n.membership.quorum()]
 	// Only commit entries from the current term by counting replicas.
 	if index > n.commitIndex && n.log[index].Term == n.currentTerm {
-		_ = n.commitLocked(index)
+		_ = n.persist(index)
 	}
 }
 
@@ -278,17 +275,13 @@ func (n *Node) AppendEntries(ctx context.Context, a AppendArgs) (AppendReply, er
 			return r, nil
 		}
 	}
-	// Truncate any conflicting suffix (if replacing) and append + fsync new entries.
-	if first < len(a.Entries) {
-		if err := n.appendLocked(a.Entries[first:]); err != nil {
+	// Commitment is limited to the matching prefix named by this RPC.
+	end := a.PrevLogIndex + uint64(len(a.Entries))
+	commit := max(n.commitIndex, min(a.LeaderCommit, end))
+	if first < len(a.Entries) || commit > n.commitIndex {
+		if err := n.persist(commit, a.Entries[first:]...); err != nil {
 			return r, err
 		}
-	}
-	// Advance follower's commitIndex up to LeaderCommit, capped at the prefix we actually have.
-	// A delayed heartbeat only confirms the prefix it names.
-	end := a.PrevLogIndex + uint64(len(a.Entries))
-	if err := n.commitLocked(min(a.LeaderCommit, end)); err != nil {
-		return r, err
 	}
 	r.Success = true
 	return r, nil

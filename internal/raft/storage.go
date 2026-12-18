@@ -82,7 +82,8 @@ func readOrInitHardState(path string, m Membership, applied uint64) (HardState, 
 	return h, false, nil
 }
 
-func openStorage(path string, m Membership, applied uint64) (*fileStorage, HardState, []Entry, error) {
+// load opens a matching metadata and log pair or initializes an empty deployment.
+func load(path string, m Membership, applied uint64) (*fileStorage, HardState, []Entry, error) {
 	h, fresh, err := readOrInitHardState(path, m, applied)
 	if err != nil {
 		return nil, h, nil, err

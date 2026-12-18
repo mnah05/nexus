@@ -131,7 +131,7 @@ func TestCorruptionAndTornTail(t *testing.T) {
 		if err := os.WriteFile(path+".log", bad, 0600); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, _, err := openStorage(path, n.membership, 0); err == nil {
+		if _, _, _, err := load(path, n.membership, 0); err == nil {
 			t.Fatal("accepted damaged log")
 		}
 		if got, err := os.ReadFile(path + ".log"); err != nil || !bytes.Equal(got, bad) {
