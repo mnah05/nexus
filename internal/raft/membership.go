@@ -2,85 +2,145 @@ package raft
 
 import (
 	"crypto/sha256"
-	"errors"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"net"
-	"net/netip"
-	"slices"
+	"os"
+	"sort"
 	"strconv"
 	"strings"
 )
 
-var errMembership = errors.New("raft: wrong cluster or sender")
-
-// Membership is fixed for a data directory. The digest detects configuration
-// mistakes on the wire. It does not authenticate a peer.
 type Membership struct {
-	ID        string
-	Peers     []string
-	Voters    []string
-	ClusterID string
+	ID        string   `json:"id"`
+	Peers     []string `json:"peers"`
+	ClusterID string   `json:"cluster_id"`
 }
 
-// ParseMembership parses a node ID and comma-separated peer list into a
-// validated Membership.
+func validateAddress(address string) error {
+	host, port, err := net.SplitHostPort(address)
+
+	if err != nil || host == "" {
+		return fmt.Errorf("invalid node address: %q", address)
+	}
+
+	number, err := strconv.Atoi(port)
+
+	if err != nil || number < 1 || number > 65535 {
+		return fmt.Errorf("invalid node port: %q", port)
+	}
+
+	return nil
+}
+
+// NewMembership constructs a static cluster configuration.
+func NewMembership(id string, peers []string) (Membership, error) {
+	if err := validateAddress(id); err != nil {
+		return Membership{}, err
+	}
+
+	seen := map[string]bool{id: true}
+	members := []string{id}
+
+	for _, peer := range peers {
+		if err := validateAddress(peer); err != nil {
+			return Membership{}, err
+		}
+
+		if seen[peer] {
+			return Membership{}, fmt.Errorf(
+				"duplicate member: %s",
+				peer,
+			)
+		}
+
+		seen[peer] = true
+		members = append(members, peer)
+	}
+
+	// Every node must derive the same cluster ID,
+	// regardless of the ordering of its peers.
+	sort.Strings(members)
+
+	hash := sha256.Sum256(
+		[]byte(strings.Join(members, ",")),
+	)
+
+	return Membership{
+		ID:        id,
+		Peers:     append([]string(nil), peers...),
+		ClusterID: hex.EncodeToString(hash[:]),
+	}, nil
+}
+
+// ParseMembership parses a comma-separated peer list.
 func ParseMembership(id, raw string) (Membership, error) {
 	var peers []string
-	if raw != "" {
-		for _, p := range strings.Split(raw, ",") {
-			peers = append(peers, strings.TrimSpace(p))
+
+	if strings.TrimSpace(raw) != "" {
+		for _, peer := range strings.Split(raw, ",") {
+			peers = append(peers, strings.TrimSpace(peer))
 		}
 	}
-	return NewMembership(strings.TrimSpace(id), peers)
+
+	return NewMembership(id, peers)
 }
 
-// NewMembership validates that id and peers form an odd-sized cluster of
-// unique canonical host:port addresses and computes the ClusterID digest.
-func NewMembership(id string, peers []string) (Membership, error) {
-	voters := append([]string{id}, peers...)
-	slices.Sort(voters)
-	for i, v := range voters {
-		if !validAddress(v) {
-			return Membership{}, fmt.Errorf("raft: invalid voter %q (expected canonical host:port)", v)
-		}
-		if i > 0 && voters[i-1] == v {
-			return Membership{}, fmt.Errorf("raft: repeated voter %q", v)
-		}
+// LoadDeployment loads a static JSON deployment manifest.
+// This simplified format is a JSON array of node addresses.
+func LoadDeployment(path string) (map[string]Membership, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
 	}
-	if len(voters)%2 == 0 {
-		return Membership{}, errors.New("raft: expected an odd number of voters including self")
-	}
-	digest := sha256.Sum256([]byte(strings.Join(voters, ",")))
-	return Membership{ID: id, Peers: slices.DeleteFunc(slices.Clone(voters), func(v string) bool { return v == id }), Voters: voters, ClusterID: fmt.Sprintf("%x", digest)}, nil
-}
 
-func validAddress(addr string) bool {
-	host, port, err := net.SplitHostPort(addr)
-	p, e := strconv.ParseUint(port, 10, 16)
-	if err != nil || e != nil || p == 0 || strconv.FormatUint(p, 10) != port || host == "" || addr != net.JoinHostPort(host, port) {
-		return false
+	var addresses []string
+
+	if err := json.Unmarshal(data, &addresses); err != nil {
+		return nil, err
 	}
-	if ip, e := netip.ParseAddr(host); e == nil {
-		return ip.String() == host && !ip.IsUnspecified() && !ip.IsMulticast() && !ip.Is4In6() && ip.Zone() == ""
+
+	if len(addresses) == 0 {
+		return nil, fmt.Errorf("empty deployment")
 	}
-	if len(host) > 253 || strings.Trim(host, "0123456789.") == "" {
-		return false
-	}
-	for _, label := range strings.Split(host, ".") {
-		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
-			return false
-		}
-		for _, r := range label {
-			if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-') {
-				return false
+
+	result := make(map[string]Membership)
+
+	for i, id := range addresses {
+		var peers []string
+
+		for j, peer := range addresses {
+			if i != j {
+				peers = append(peers, peer)
 			}
 		}
+
+		membership, err := NewMembership(id, peers)
+		if err != nil {
+			return nil, err
+		}
+
+		result[id] = membership
 	}
-	return true
+
+	return result, nil
 }
 
-func (m Membership) quorum() int { return len(m.Voters)/2 + 1 }
-func (m Membership) accepts(peer, cluster string) bool {
-	_, ok := slices.BinarySearch(m.Peers, peer)
-	return ok && cluster == m.ClusterID
+func (n *Node) majority() int {
+	return (len(n.peers)+1)/2 + 1
+}
+
+func (n *Node) isMember(id string) bool {
+	if id == n.id {
+		return true
+	}
+
+	for _, peer := range n.peers {
+		if peer == id {
+			return true
+		}
+	}
+
+	return false
 }

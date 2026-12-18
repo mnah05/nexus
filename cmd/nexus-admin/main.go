@@ -45,7 +45,7 @@ func run(args []string, out io.Writer) error {
 		if !ok {
 			return errors.New("unknown local voter")
 		}
-		return internal.UpgradeLegacy(args[3], args[4], m)
+		return upgradeLegacy(args[3], args[4], m)
 	case len(args) == 2 && args[0] == "export":
 		data, err := internal.ExportLegacy(args[1])
 		if err != nil {

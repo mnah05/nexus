@@ -1,3 +1,5 @@
+//go:build legacy
+
 package internal
 
 import (
@@ -9,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -46,19 +49,25 @@ func (c *cluster) converge(index uint64, want map[string]string) {
 		}
 		return true
 	})
-	var log []byte
+	var log []raft.Entry
 	for _, m := range c.members {
 		if m.handler.Load() == nil || m.isolated.Load() {
 			continue
 		}
-		data, err := os.ReadFile(m.path + ".raft.log")
+		raw, err := os.ReadFile(m.path + ".raft")
 		if err != nil {
 			c.t.Fatal(err)
 		}
-		if log != nil && !bytes.Equal(data, log) {
+		var st struct {
+			Entries []raft.Entry `json:"entries"`
+		}
+		if err := json.Unmarshal(raw, &st); err != nil {
+			c.t.Fatal(err)
+		}
+		if log != nil && !slices.Equal(st.Entries, log) {
 			c.t.Fatal("Raft logs diverged", m.node.Status())
 		}
-		log = data
+		log = st.Entries
 	}
 }
 

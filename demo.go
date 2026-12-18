@@ -21,7 +21,9 @@ var demoPorts = []string{"8001", "8002", "8003"}
 
 func demoConfig(membership raft.Membership, port, path string) bool {
 	i := slices.Index(demoPorts, port)
-	return i >= 0 && membership.ID == "localhost:"+port && path == fmt.Sprintf("/tmp/nexus_cluster/n%d.wal", i+1) && slices.Equal(membership.Voters, []string{"localhost:8001", "localhost:8002", "localhost:8003"})
+	voters := append([]string{membership.ID}, membership.Peers...)
+	slices.Sort(voters)
+	return i >= 0 && membership.ID == "localhost:"+port && path == fmt.Sprintf("/tmp/nexus_cluster/n%d.wal", i+1) && slices.Equal(voters, []string{"localhost:8001", "localhost:8002", "localhost:8003"})
 }
 
 func replaceEnv(existing []string, updates map[string]string) []string {
@@ -143,7 +145,8 @@ func handleDemoRestartPeer(membership raft.Membership, port string) http.Handler
 }
 
 func startPeerProcess(membership raft.Membership, targetAddress, targetPort string, portNumber int) error {
-	peers := slices.DeleteFunc(slices.Clone(membership.Voters), func(id string) bool { return id == targetAddress })
+	voters := append([]string{membership.ID}, membership.Peers...)
+	peers := slices.DeleteFunc(voters, func(id string) bool { return id == targetAddress })
 	targetWal := fmt.Sprintf("/tmp/nexus_cluster/n%d.wal", portNumber-8000)
 	executable, err := os.Executable()
 	if err != nil {

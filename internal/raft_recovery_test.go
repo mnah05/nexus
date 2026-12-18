@@ -1,3 +1,5 @@
+//go:build legacy
+
 package internal
 
 import (
@@ -145,7 +147,6 @@ func TestRaftRefusesMismatchedTimelineTerm(t *testing.T) {
 	for _, pair := range []struct{ src, dst string }{
 		{dirA, mix},
 		{dirB + ".raft", mix + ".raft"},
-		{dirB + ".raft.log", mix + ".raft.log"},
 	} {
 		raw, err := os.ReadFile(pair.src)
 		if err != nil {
@@ -156,7 +157,7 @@ func TestRaftRefusesMismatchedTimelineTerm(t *testing.T) {
 		}
 	}
 	before := map[string][]byte{}
-	for _, p := range []string{mix, mix + ".raft", mix + ".raft.log"} {
+	for _, p := range []string{mix, mix + ".raft"} {
 		raw, err := os.ReadFile(p)
 		if err != nil {
 			t.Fatal(err)

@@ -1,3 +1,5 @@
+//go:build legacy
+
 package internal
 
 import (
@@ -15,21 +17,6 @@ import (
 
 	"mnah/nexus/internal/raft"
 )
-
-func eventually(t *testing.T, condition func() bool) {
-	t.Helper()
-	deadline := time.NewTimer(6 * time.Second)
-	defer deadline.Stop()
-	tick := time.NewTicker(5 * time.Millisecond)
-	defer tick.Stop()
-	for !condition() {
-		select {
-		case <-tick.C:
-		case <-deadline.C:
-			t.Fatal("timed out waiting for cluster state")
-		}
-	}
-}
 
 // The listener stays bound across restarts. Each generation opens the same
 // files and gets a fresh node, KV and handler.

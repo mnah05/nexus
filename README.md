@@ -25,7 +25,7 @@ The write returns `ok`, the log index `idx`, and the key and value. The read ret
 
 ### Run a one-voter node
 
-`make run` starts a one-voter Raft node on `:8080` using `wal.log`, `wal.log.raft`, and `wal.log.raft.log`. It listens on `127.0.0.1`, elects itself, commits an initial `NOOP`, and routes all writes through Raft.
+`make run` starts a one-voter Raft node on `:8080` using `wal.log` and `wal.log.raft`. It listens on `127.0.0.1`, elects itself, commits an initial `NOOP`, and routes all writes through Raft.
 
 ### Run a three-node demo cluster
 

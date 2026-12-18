@@ -1,0 +1,461 @@
+package raft
+
+import (
+	"context"
+	"fmt"
+	"time"
+)
+
+// termAt returns the term of an entry at a given index.
+// Index 0 represents the beginning of an empty log.
+// Caller must hold n.mu.
+func (n *Node) termAt(index uint64) uint64 {
+	if index == 0 {
+		return 0
+	}
+
+	return n.log[index-1].Term
+}
+
+// AppendEntries handles incoming replication requests
+// and heartbeats from the leader.
+func (n *Node) AppendEntries(args AppendArgs) (AppendReply, error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	reply := AppendReply{
+		ClusterID: n.clusterID,
+		VoterID:   n.id,
+		Term:      n.currTerm,
+	}
+
+	if n.fatalErr != nil {
+		return reply, n.fatalErr
+	}
+
+	if n.ctx.Err() != nil {
+		return reply, n.ctx.Err()
+	}
+
+	// Reject requests from unknown nodes.
+	if args.ClusterID != n.clusterID ||
+		!n.isMember(args.LeaderID) ||
+		args.LeaderID == n.id {
+		return reply, fmt.Errorf("invalid leader")
+	}
+
+	// Reject requests from an outdated leader.
+	if args.Term < n.currTerm {
+		return reply, nil
+	}
+
+	// Recognize the leader and step down if necessary.
+	if args.Term > n.currTerm || n.role != Follower {
+		if err := n.becomeFollower(args.Term); err != nil {
+			return reply, err
+		}
+	}
+
+	n.leaderID = args.LeaderID
+	n.resetElectionTimer()
+
+	reply.Term = n.currTerm
+
+	// The follower must contain the preceding entry.
+	if args.PrevLogIndex > n.lastLogIndex() {
+		return reply, nil
+	}
+
+	// The preceding entry must have the same term.
+	if n.termAt(args.PrevLogIndex) != args.PrevLogTerm {
+		return reply, nil
+	}
+
+	// Validate incoming entries before modifying our log.
+	previousTerm := args.PrevLogTerm
+
+	for i, entry := range args.Entries {
+		expectedIndex := args.PrevLogIndex + uint64(i) + 1
+
+		if entry.Idx != expectedIndex ||
+			entry.Term == 0 ||
+			entry.Term < previousTerm ||
+			entry.Term > args.Term {
+			return reply, fmt.Errorf("invalid log entry")
+		}
+
+		switch entry.Op {
+		case OpSet, OpDel, OpNoop:
+		default:
+			return reply, fmt.Errorf("invalid operation")
+		}
+
+		previousTerm = entry.Term
+	}
+
+	changed := false
+
+	// Find conflicting entries and replace the conflicting suffix.
+	for i, entry := range args.Entries {
+		index := entry.Idx
+
+		if index <= n.lastLogIndex() {
+			existing := n.log[index-1]
+
+			if existing.Term == entry.Term {
+				// Identical index and term must identify
+				// the same command.
+				if existing != entry {
+					return reply, fmt.Errorf("log identity conflict")
+				}
+
+				continue
+			}
+
+			// Committed entries must never be overwritten.
+			if index <= n.commitIndex {
+				return reply, fmt.Errorf(
+					"attempt to overwrite committed entry",
+				)
+			}
+
+			// Remove the conflicting entry and everything after it.
+			n.log = n.log[:index-1]
+		}
+
+		// Append the remaining entries from the leader.
+		n.log = append(n.log, args.Entries[i:]...)
+		changed = true
+		break
+	}
+
+	// Only commit entries covered by this AppendEntries request.
+	lastMatched := args.PrevLogIndex + uint64(len(args.Entries))
+
+	if args.LeaderCommit > n.commitIndex {
+		newCommit := args.LeaderCommit
+
+		if newCommit > lastMatched {
+			newCommit = lastMatched
+		}
+
+		if newCommit > n.commitIndex {
+			n.commitIndex = newCommit
+			changed = true
+		}
+	}
+
+	// Persist both log changes and commit index before replying.
+	if changed {
+		if err := n.persist(); err != nil {
+			n.failLocked(err)
+			return reply, err
+		}
+	}
+
+	// Execute committed commands in order.
+	if err := n.applyCommitted(); err != nil {
+		n.failLocked(err)
+		return reply, err
+	}
+
+	reply.Success = true
+
+	return reply, nil
+}
+
+// replicateToPeer sends entries to an individual follower.
+func (n *Node) replicateToPeer(peer string) {
+	n.mu.Lock()
+
+	if n.role != Leader || n.ctx.Err() != nil {
+		n.mu.Unlock()
+		return
+	}
+
+	next := n.nextIndex[peer]
+
+	if next == 0 {
+		next = 1
+	}
+
+	prevIndex := next - 1
+
+	// Send one entry at a time to keep RPC sizes bounded.
+	// We can introduce batching later.
+	var entries []Entry
+
+	if next <= n.lastLogIndex() {
+		entries = []Entry{n.log[next-1]}
+	}
+
+	args := AppendArgs{
+		ClusterID:    n.clusterID,
+		Term:         n.currTerm,
+		LeaderID:     n.id,
+		PrevLogIndex: prevIndex,
+		PrevLogTerm:  n.termAt(prevIndex),
+		Entries:      entries,
+		LeaderCommit: n.commitIndex,
+	}
+
+	n.mu.Unlock()
+
+	// Never perform network operations while holding n.mu.
+	ctx, cancel := context.WithTimeout(n.ctx, rpcTimeout)
+	defer cancel()
+
+	reply, err := n.transport.AppendEntries(ctx, peer, args)
+	if err != nil {
+		return
+	}
+
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	if n.ctx.Err() != nil {
+		return
+	}
+
+	if reply.ClusterID != n.clusterID ||
+		reply.VoterID != peer {
+		return
+	}
+
+	// A higher term means we are no longer the leader.
+	if reply.Term > n.currTerm {
+		if err := n.becomeFollower(reply.Term); err != nil {
+			return
+		}
+
+		return
+	}
+
+	// Ignore responses belonging to an old leadership term.
+	if n.role != Leader ||
+		n.currTerm != args.Term ||
+		reply.Term != n.currTerm {
+		return
+	}
+
+	if reply.Success {
+		// The follower now matches our log through this index.
+		matched := args.PrevLogIndex + uint64(len(args.Entries))
+
+		if matched > n.matchIndex[peer] {
+			n.matchIndex[peer] = matched
+		}
+
+		n.nextIndex[peer] = n.matchIndex[peer] + 1
+
+		n.advanceCommitIndex()
+	} else {
+		// The follower's log does not match ours.
+		// Move backward and retry during the next round.
+		if n.nextIndex[peer] > 1 {
+			n.nextIndex[peer]--
+		}
+	}
+}
+
+// advanceCommitIndex checks whether a majority has replicated
+// an entry belonging to the current term.
+// Caller must hold n.mu.
+func (n *Node) advanceCommitIndex() {
+	if n.role != Leader || n.ctx.Err() != nil {
+		return
+	}
+
+	for index := n.lastLogIndex(); index > n.commitIndex; index-- {
+		// A leader can directly commit only entries
+		// belonging to its current term.
+		if n.termAt(index) != n.currTerm {
+			continue
+		}
+
+		// The leader already has its own entry.
+		count := 1
+
+		for _, peer := range n.peers {
+			if n.matchIndex[peer] >= index {
+				count++
+			}
+		}
+
+		if count < n.majority() {
+			continue
+		}
+
+		n.commitIndex = index
+
+		// Persist commitment before applying commands.
+		if err := n.persist(); err != nil {
+			n.failLocked(err)
+			return
+		}
+
+		if err := n.applyCommitted(); err != nil {
+			n.failLocked(err)
+			return
+		}
+
+		return
+	}
+}
+
+// sendHeartbeats performs a replication round.
+//
+// If a follower is caught up, it receives an empty
+// AppendEntries request, which acts as a heartbeat.
+func (n *Node) sendHeartbeats() {
+	n.mu.Lock()
+
+	if n.role != Leader || n.ctx.Err() != nil {
+		n.mu.Unlock()
+		return
+	}
+
+	// Also handles single-node clusters.
+	n.advanceCommitIndex()
+
+	n.mu.Unlock()
+
+	for _, peer := range n.peers {
+		n.mu.Lock()
+
+		// Allow only one outstanding replication RPC per peer.
+		if n.role != Leader ||
+			n.ctx.Err() != nil ||
+			n.replicating[peer] {
+			n.mu.Unlock()
+			continue
+		}
+
+		n.replicating[peer] = true
+		n.wg.Add(1)
+
+		n.mu.Unlock()
+
+		go func(peer string) {
+			defer n.wg.Done()
+
+			defer func() {
+				n.mu.Lock()
+				n.replicating[peer] = false
+				n.mu.Unlock()
+			}()
+
+			n.replicateToPeer(peer)
+		}(peer)
+	}
+}
+
+// Submit accepts a client command and waits until it
+// has been committed and applied.
+func (n *Node) Submit(
+	ctx context.Context,
+	entry Entry,
+) (uint64, error) {
+	n.mu.Lock()
+
+	if n.fatalErr != nil {
+		err := n.fatalErr
+		n.mu.Unlock()
+		return 0, err
+	}
+
+	if n.ctx.Err() != nil {
+		n.mu.Unlock()
+		return 0, n.ctx.Err()
+	}
+
+	if ctx.Err() != nil {
+		n.mu.Unlock()
+		return 0, ctx.Err()
+	}
+
+	if n.role != Leader {
+		n.mu.Unlock()
+		return 0, ErrNotLeader
+	}
+
+	if entry.Op != OpSet && entry.Op != OpDel {
+		n.mu.Unlock()
+		return 0, fmt.Errorf("invalid client operation")
+	}
+
+	if entry.Key == "" {
+		n.mu.Unlock()
+		return 0, fmt.Errorf("empty key")
+	}
+
+	if entry.Op == OpDel {
+		entry.Val = ""
+	}
+
+	// Assign the command its Raft index and term.
+	entry.Idx = n.lastLogIndex() + 1
+	entry.Term = n.currTerm
+
+	n.log = append(n.log, entry)
+
+	if err := n.persist(); err != nil {
+		n.failLocked(err)
+		n.mu.Unlock()
+		return 0, err
+	}
+
+	// Immediately commit if this is a single-node cluster.
+	n.advanceCommitIndex()
+
+	n.mu.Unlock()
+
+	// Wait for the background replication loop to commit it.
+	// Polling is intentionally simple for our first version.
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+
+	timeout := time.NewTimer(3 * time.Second)
+	defer timeout.Stop()
+
+	for {
+		n.mu.Lock()
+
+		if n.fatalErr != nil {
+			err := n.fatalErr
+			n.mu.Unlock()
+			return 0, err
+		}
+
+		// Confirm that this exact command was committed.
+		if entry.Idx <= n.lastApplied &&
+			entry.Idx <= n.lastLogIndex() &&
+			n.log[entry.Idx-1] == entry {
+			n.mu.Unlock()
+			return entry.Idx, nil
+		}
+
+		// Leadership changed before our command was committed.
+		if n.role != Leader ||
+			n.currTerm != entry.Term {
+			n.mu.Unlock()
+			return 0, ErrNotLeader
+		}
+
+		n.mu.Unlock()
+
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+
+		case <-n.ctx.Done():
+			return 0, n.ctx.Err()
+
+		case <-timeout.C:
+			return 0, ErrNoQuorum
+
+		case <-ticker.C:
+			// Check again.
+		}
+	}
+}

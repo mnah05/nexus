@@ -2,269 +2,287 @@ package raft
 
 import (
 	"context"
-	"errors"
-	"math/rand/v2"
+	"fmt"
+	"math/rand"
 	"time"
 )
 
-// VoteArgs is the RequestVote RPC payload.
-// Log index and term are used to reject candidates with outdated logs.
-type VoteArgs struct {
-	ClusterID    string `json:"cluster_id"`
-	Term         uint64 `json:"term"`
-	CandidateID  string `json:"candidate_id"`
-	LastLogIndex uint64 `json:"last_log_index"`
-	LastLogTerm  uint64 `json:"last_log_term"`
+const (
+	minElectionTimeout = 300 * time.Millisecond
+	maxElectionTimeout = 600 * time.Millisecond
+	rpcTimeout         = 150 * time.Millisecond
+)
+
+// resetElectionTimer sets a randomized election deadline.
+// Randomization reduces the chances of simultaneous elections.
+// Caller must hold n.mu.
+func (n *Node) resetElectionTimer() {
+	timeout := minElectionTimeout +
+		time.Duration(rand.Int63n(
+			int64(maxElectionTimeout-minElectionTimeout),
+		))
+
+	n.electionDeadline = time.Now().Add(timeout)
 }
 
-// VoteReply contains a peer's voting decision.
-// A higher term forces the candidate to step down.
-type VoteReply struct {
-	ClusterID   string `json:"cluster_id"`
-	VoterID     string `json:"voter_id"`
-	Term        uint64 `json:"term"`
-	VoteGranted bool   `json:"vote_granted"`
+// lastLogIndex returns the index of the last log entry.
+// Raft indexes start at 1. An empty log has index 0.
+// Caller must hold n.mu.
+func (n *Node) lastLogIndex() uint64 {
+	return uint64(len(n.log))
 }
 
-// observeTerm handles leadership transitions when a higher term
-// or a leader in the current term is observed.
-// Caller must hold serial and mu.
-func (n *Node) observeTerm(term uint64, leader string) error {
-	if !n.Ready() {
-		return n.ctx.Err()
+// lastLogTerm returns the term of the last log entry.
+// Caller must hold n.mu.
+func (n *Node) lastLogTerm() uint64 {
+	if len(n.log) == 0 {
+		return 0
 	}
 
-	// Ignore stale terms and same-term observations without a leader.
-	if term == 0 || term < n.currentTerm || term == n.currentTerm && leader == "" {
-		return nil
-	}
-
-	if n.role == Leader {
-		// Release pending clients on leadership loss.
-		// Their operations may still be committed by a future leader.
-		for _, done := range n.waiters {
-			close(done)
-		}
-		clear(n.waiters)
-
-		if leader == "" {
-			n.resetDeadline()
-		}
-	}
-
-	n.role, n.leaderID = Follower, leader
-
-	if term == n.currentTerm {
-		return nil
-	}
-
-	// A higher term invalidates the previous vote.
-	// Persist both changes to preserve election safety across crashes.
-	n.currentTerm, n.votedFor = term, ""
-	return n.persist(n.commitIndex)
+	return n.log[len(n.log)-1].Term
 }
 
-// resetDeadline randomizes the election timeout to reduce split votes.
-// Caller must hold mu.
-func (n *Node) resetDeadline() {
-	timeout := n.ElectionMinTime
-	if spread := n.ElectionMaxTime - timeout; spread > 0 {
-		timeout += rand.N(spread)
-	}
-	n.deadline = time.Now().Add(timeout)
-}
+// becomeFollower transitions the node into a follower.
+// A higher term invalidates the vote from the previous term.
+// Caller must hold n.mu.
+func (n *Node) becomeFollower(term uint64) error {
+	if term > n.currTerm {
+		n.currTerm = term
+		n.votedFor = ""
 
-// run drives elections and periodic replication until node shutdown.
-// Leaders use deadline for heartbeats; followers and candidates use it
-// for election timeouts.
-func (n *Node) run() {
-	// Check deadlines more frequently than the heartbeat interval.
-	ticker := time.NewTicker(max(time.Millisecond, n.HeartbeatInterval/5))
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-n.ctx.Done():
-			return
-
-		case now := <-ticker.C:
-			n.mu.Lock()
-			due := !now.Before(n.deadline)
-			leader := n.role == Leader
-
-			if due && leader {
-				n.deadline = now.Add(n.HeartbeatInterval)
-				n.replicate()
-			}
-
-			// startElection acquires its own locks.
-			n.mu.Unlock()
-
-			if due && !leader {
-				n.startElection(now)
-			}
+		// Persist the new term before continuing.
+		if err := n.persist(); err != nil {
+			n.failLocked(err)
+			return err
 		}
 	}
+
+	n.role = Follower
+	n.leaderID = ""
+	n.votesReceived = make(map[string]bool)
+
+	return nil
 }
 
-// startElection advances the term, persists a self-vote and requests
-// votes concurrently. A majority promotes the candidate to leader.
-func (n *Node) startElection(now time.Time) {
-	// serial prevents competing state changes during disk I/O.
-	// persist temporarily releases mu while retaining serial.
-	n.serial.Lock()
-	defer n.serial.Unlock()
+// RequestVote handles an incoming vote request from a candidate.
+func (n *Node) RequestVote(args VoteArgs) (VoteReply, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 
-	// Recheck after locking: a heartbeat or role change may have
-	// occurred since run observed the expired deadline.
-	if !n.Ready() || n.role == Leader || now.Before(n.deadline) {
-		return
+	reply := VoteReply{
+		ClusterID: n.clusterID,
+		VoterID:   n.id,
+		Term:      n.currTerm,
 	}
 
-	// Prevent term overflow, which would violate monotonicity.
-	if n.currentTerm == ^uint64(0) {
-		n.failLocked(errors.New("raft: term exhausted"))
-		return
+	// Do not participate if the node has failed or stopped.
+	if n.fatalErr != nil {
+		return reply, n.fatalErr
 	}
 
-	n.currentTerm++
-	n.role, n.leaderID, n.votedFor = Candidate, "", n.membership.ID
-	n.resetDeadline()
-
-	// Persist the term and self-vote before sending RPCs.
-	// A restart must not allow another vote in the same term.
-	if n.persist(n.commitIndex) != nil {
-		return
+	if n.ctx.Err() != nil {
+		return reply, n.ctx.Err()
 	}
 
-	// Vote counter is shared by response goroutines and protected
-	// by serial and mu.
-	votes := 0
-	countVote := func() {
-		votes++
-		if votes < n.membership.quorum() {
-			return
+	// Reject candidates that do not belong to our cluster.
+	if args.ClusterID != n.clusterID ||
+		!n.isMember(args.CandidateID) {
+		return reply, fmt.Errorf("invalid candidate")
+	}
+
+	// Reject candidates from older terms.
+	if args.Term < n.currTerm {
+		return reply, nil
+	}
+
+	// A higher term forces us to become a follower.
+	if args.Term > n.currTerm {
+		if err := n.becomeFollower(args.Term); err != nil {
+			return reply, err
+		}
+	}
+
+	reply.Term = n.currTerm
+
+	// A node can vote for only one candidate per term.
+	canVote := n.votedFor == "" ||
+		n.votedFor == args.CandidateID
+
+	// Compare the last log term first, then the log index.
+	// The candidate must have a log at least as recent as ours.
+	upToDate :=
+		args.LastLogTerm > n.lastLogTerm() ||
+			(args.LastLogTerm == n.lastLogTerm() &&
+				args.LastLogIndex >= n.lastLogIndex())
+
+	if canVote && upToDate {
+		n.votedFor = args.CandidateID
+
+		// Persist the vote BEFORE acknowledging it.
+		// Otherwise, a restart could allow us to vote twice.
+		if err := n.persist(); err != nil {
+			n.failLocked(err)
+			return reply, err
 		}
 
-		// Append a current-term no-op before assuming leadership.
-		// Once committed, it also commits preceding log entries.
-		next := n.lastIndex() + 1
-		if n.persist(n.commitIndex, Entry{Idx: next, Term: n.currentTerm, Op: OpNoop}) != nil {
-			return
-		}
-
-		n.role, n.leaderID = Leader, n.membership.ID
-		size := len(n.membership.Peers)
-
-		// Initialize per-peer replication state.
-		// nextIndex: next entry to send.
-		// matchIndex: highest confirmed replicated entry.
-		// contact: peer communication timestamp.
-		// sending: replication request in progress.
-		n.nextIndex, n.matchIndex = make([]uint64, size), make([]uint64, size)
-		n.contact, n.sending = make([]time.Time, size), make([]bool, size)
-
-		// Begin replication from the newly appended no-op.
-		for i := range n.nextIndex {
-			n.nextIndex[i] = next
-		}
-
-		n.deadline = time.Now().Add(n.HeartbeatInterval)
-		n.replicate()
+		n.resetElectionTimer()
+		reply.VoteGranted = true
 	}
 
-	// Count our own vote first. This also supports single-node clusters.
-	countVote()
-	if n.role != Candidate {
+	return reply, nil
+}
+
+// startElection begins a new election when the election
+// deadline expires.
+func (n *Node) startElection() {
+	n.mu.Lock()
+
+	// Leaders and stopped nodes cannot start elections.
+	// Recheck the deadline in case a heartbeat arrived.
+	if n.ctx.Err() != nil ||
+		n.role == Leader ||
+		time.Now().Before(n.electionDeadline) {
+		n.mu.Unlock()
 		return
 	}
 
-	// Capture election state so delayed responses can be identified.
+	// Become a candidate and enter a new term.
+	n.role = Candidate
+	n.currTerm++
+	n.votedFor = n.id
+	n.leaderID = ""
+
+	// Every candidate begins by voting for itself.
+	n.votesReceived = map[string]bool{
+		n.id: true,
+	}
+
+	n.resetElectionTimer()
+
+	// Persist the new term and self-vote before sending RPCs.
+	if err := n.persist(); err != nil {
+		n.failLocked(err)
+		n.mu.Unlock()
+		return
+	}
+
 	args := VoteArgs{
-		ClusterID: n.membership.ClusterID, Term: n.currentTerm, CandidateID: n.membership.ID,
-		LastLogIndex: n.lastIndex(), LastLogTerm: n.lastTerm(),
+		ClusterID:    n.clusterID,
+		Term:         n.currTerm,
+		CandidateID:  n.id,
+		LastLogIndex: n.lastLogIndex(),
+		LastLogTerm:  n.lastLogTerm(),
 	}
 
-	// Request one vote from each peer concurrently.
-	for _, peer := range n.membership.Peers {
-		n.wg.Go(func() {
-			ctx, cancel := context.WithTimeout(n.ctx, n.RequestTimeout)
-			defer cancel()
+	// A single-node cluster already has a majority.
+	if len(n.votesReceived) >= n.majority() {
+		n.becomeLeader()
+		n.mu.Unlock()
+		return
+	}
 
-			reply, err := n.transport.RequestVote(ctx, peer, args)
+	// Register workers before releasing the mutex.
+	n.wg.Add(len(n.peers))
 
-			// Reject failed requests and unexpected peer identities.
-			if err != nil || reply.VoterID != peer || reply.ClusterID != args.ClusterID {
-				return
-			}
+	n.mu.Unlock()
 
-			n.serial.Lock()
-			defer n.serial.Unlock()
-			n.mu.Lock()
-			defer n.mu.Unlock()
+	// Send vote requests concurrently.
+	// Never hold the mutex during network operations.
+	for _, peer := range n.peers {
+		go func(peer string) {
+			defer n.wg.Done()
 
-			// Observe higher terms even if this election is obsolete.
-			// Only count votes while still a candidate in the original term.
-			if n.observeTerm(reply.Term, "") != nil || n.role != Candidate || n.currentTerm != args.Term {
-				return
-			}
-
-			if reply.Term == args.Term && reply.VoteGranted {
-				countVote()
-			}
-		})
+			n.requestVoteFromPeer(peer, args)
+		}(peer)
 	}
 }
 
-// RequestVote handles incoming election RPCs.
-// Grants at most one distinct candidate a durable vote per term,
-// provided the candidate's log is at least as up to date as ours.
-func (n *Node) RequestVote(ctx context.Context, a VoteArgs) (VoteReply, error) {
-	// Reject candidates outside the configured cluster.
-	if !n.membership.accepts(a.CandidateID, a.ClusterID) {
-		return VoteReply{}, errMembership
+// requestVoteFromPeer sends a RequestVote RPC and processes
+// the response from an individual peer.
+func (n *Node) requestVoteFromPeer(peer string, args VoteArgs) {
+	ctx, cancel := context.WithTimeout(n.ctx, rpcTimeout)
+	defer cancel()
+
+	reply, err := n.transport.RequestVote(ctx, peer, args)
+	if err != nil {
+		return
 	}
 
-	n.serial.Lock()
-	defer n.serial.Unlock()
 	n.mu.Lock()
 	defer n.mu.Unlock()
 
-	if err := ctx.Err(); err != nil {
-		return VoteReply{}, err
+	if n.ctx.Err() != nil {
+		return
 	}
 
-	// Adopt and persist a higher term before evaluating the vote.
-	if err := n.observeTerm(a.Term, ""); err != nil {
-		return VoteReply{}, err
+	// Verify the identity of the responding node.
+	if reply.ClusterID != n.clusterID ||
+		reply.VoterID != peer {
+		return
 	}
 
-	r := VoteReply{Term: n.currentTerm, ClusterID: n.membership.ClusterID, VoterID: n.membership.ID}
-
-	// Raft compares the last log term first, then the last log index.
-	// This restriction helps preserve committed entries across elections.
-	fresh := a.LastLogTerm > n.lastTerm() || a.LastLogTerm == n.lastTerm() && a.LastLogIndex >= n.lastIndex()
-
-	// Allow repeated requests from the same candidate, but never
-	// grant votes to different candidates within the same term.
-	eligible := n.votedFor == "" || n.votedFor == a.CandidateID
-
-	if a.Term == 0 || a.Term != n.currentTerm || !fresh || !eligible {
-		return r, nil
-	}
-
-	// Make the voting decision durable before acknowledging it.
-	if n.votedFor == "" {
-		n.votedFor = a.CandidateID
-		if err := n.persist(n.commitIndex); err != nil {
-			return r, err
+	// Discovering a higher term forces us to step down,
+	// even if we have already become the leader.
+	if reply.Term > n.currTerm {
+		if err := n.becomeFollower(reply.Term); err != nil {
+			return
 		}
+
+		return
 	}
 
-	// Give the candidate time to establish leadership.
-	n.resetDeadline()
-	r.VoteGranted = true
-	return r, nil
+	// Ignore delayed responses from previous elections.
+	if n.role != Candidate ||
+		n.currTerm != args.Term ||
+		reply.Term != n.currTerm {
+		return
+	}
+
+	if !reply.VoteGranted {
+		return
+	}
+
+	// A map prevents counting the same peer's vote twice.
+	n.votesReceived[peer] = true
+
+	// Become leader once a majority has voted for us.
+	if len(n.votesReceived) >= n.majority() {
+		n.becomeLeader()
+	}
+}
+
+// becomeLeader transitions a successful candidate into a leader
+// and initializes the log replication state.
+// Caller must hold n.mu.
+func (n *Node) becomeLeader() {
+	n.role = Leader
+	n.leaderID = n.id
+
+	n.nextIndex = make(map[string]uint64)
+	n.matchIndex = make(map[string]uint64)
+
+	lastIndex := n.lastLogIndex()
+
+	// Initialize replication state for every follower.
+	for _, peer := range n.peers {
+		n.nextIndex[peer] = lastIndex + 1
+		n.matchIndex[peer] = 0
+	}
+
+	// Append a NOOP entry in the current term.
+	// Once committed, it also establishes commitment of
+	// preceding entries from older terms.
+	n.log = append(n.log, Entry{
+		Idx:  lastIndex + 1,
+		Term: n.currTerm,
+		Op:   OpNoop,
+	})
+
+	// Persist the entry before replicating it.
+	if err := n.persist(); err != nil {
+		n.failLocked(err)
+		return
+	}
+
+	n.advanceCommitIndex()
 }

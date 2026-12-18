@@ -46,7 +46,7 @@ func main() {
 	}
 
 	kv, raftNode := mustOpenServices(walPath, membership)
-	slog.Info("recovered Raft", "node", membership.ID, "voters", membership.Voters, "cluster_id", membership.ClusterID, "status", raftNode.Status())
+	slog.Info("recovered Raft", "node", membership.ID, "peers", membership.Peers, "cluster_id", membership.ClusterID, "status", raftNode.Status())
 
 	// Admin controls are intentionally local-demo oriented. They let the UI
 	// stop a node to exercise elections and restart it without losing its WAL.
@@ -68,7 +68,6 @@ func main() {
 		}
 	}()
 
-	raftNode.Run()
 	restart := waitForStop(serverErr, restartSignal, shutdownSignal, raftNode, kv)
 	shutdownGracefully(server, raftNode, kv)
 	if restart {
@@ -85,24 +84,49 @@ func initLogger(format string) {
 	slog.SetDefault(slog.New(handler))
 }
 
-func mustOpenServices(walPath string, membership raft.Membership) (*internal.KV, *raft.Node) {
+func mustOpenServices(
+	walPath string,
+	membership raft.Membership,
+) (*internal.KV, *raft.Node) {
 	kv, err := internal.NewKV(walPath)
+
 	if err != nil {
 		slog.Error("KV recovery failed", "error", err)
 		os.Exit(1)
 	}
-	raftNode, err := raft.OpenNode(context.Background(), membership.ID, membership.Peers, kv, raft.NewHTTPTransport(raft.DefaultRequestTimeout), walPath+".raft")
+
+	cfg := raft.Config{
+		ID:        membership.ID,
+		ClusterID: membership.ClusterID,
+		Peers:     membership.Peers,
+		StatePath: walPath + ".raft",
+	}
+
+	transport := raft.NewHTTPTransport(
+		raft.DefaultRequestTimeout,
+	)
+
+	raftNode, err := raft.OpenNode(cfg, kv, transport)
+
 	if err != nil {
 		kv.Close()
+
 		slog.Error("Raft recovery failed", "error", err)
 		os.Exit(1)
 	}
-	if err := kv.SetTiming(internal.DefaultSnapshotInterval); err != nil {
+
+	if err := kv.SetTiming(
+		internal.DefaultSnapshotInterval,
+	); err != nil {
 		raftNode.Close()
 		kv.Close()
+
 		slog.Error("starting snapshots", "error", err)
 		os.Exit(1)
 	}
+
+	raftNode.Start()
+
 	return kv, raftNode
 }
 
@@ -209,7 +233,7 @@ func resolveConfig(args []string, env func(string) string) (string, string, raft
 // A partially restored directory must never be mistaken for a fresh voter.
 func checkFiles(path string) error {
 	found := 0
-	for _, suffix := range []string{"", ".raft", ".raft.log", ".snap"} {
+	for _, suffix := range []string{"", ".raft", ".snap"} {
 		info, err := os.Lstat(path + suffix)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
@@ -228,7 +252,7 @@ func checkFiles(path string) error {
 			found++
 		}
 	}
-	if found != 0 && found != 3 {
+	if found != 0 && found != 2 {
 		return errors.New("incomplete KV and Raft files, restore complete files or migrate offline")
 	}
 	return nil

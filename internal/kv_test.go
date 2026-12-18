@@ -266,3 +266,18 @@ func testDel(kv *KV, key string) (uint64, error) {
 	idx := kv.NextIdx()
 	return idx, kv.ApplyRaft("DEL", idx, 1, key, "")
 }
+
+func eventually(t *testing.T, condition func() bool) {
+	t.Helper()
+	deadline := time.NewTimer(6 * time.Second)
+	defer deadline.Stop()
+	tick := time.NewTicker(5 * time.Millisecond)
+	defer tick.Stop()
+	for !condition() {
+		select {
+		case <-tick.C:
+		case <-deadline.C:
+			t.Fatal("timed out waiting for cluster state")
+		}
+	}
+}
