@@ -34,6 +34,7 @@ func (n *Node) Run() {
 func (n *Node) failLocked(err error) error {
 	n.role, n.leaderID = Follower, ""
 	n.cancel(err)
+	clear(n.waiters)
 	slog.Error("Raft stopped, restart required", "node", n.membership.ID, "term", n.currentTerm, "commit", n.commitIndex, "applied", n.lastApplied, "error", err)
 	return err
 }
@@ -71,6 +72,7 @@ func (n *Node) Close() {
 	n.mu.Lock()
 	n.cancel(nil)
 	n.role, n.leaderID = Follower, ""
+	clear(n.waiters)
 	n.mu.Unlock()
 	n.wg.Wait()
 	// Also wait for an inbound RPC that is already persisting state.

@@ -142,6 +142,7 @@ type Node struct {
 	sending               []bool
 
 	applyWake, commitWake chan struct{}
+	submissions           chan func()
 	waiters               map[uint64]chan uint64
 	ctx                   context.Context
 	cancel                context.CancelCauseFunc

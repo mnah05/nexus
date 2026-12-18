@@ -64,7 +64,7 @@ func OpenNode(ctx context.Context, id string, peers []string, kv PersistentStore
 		membership: m, store: kv, transport: tr, storage: disk,
 		currentTerm: h.CurrentTerm, votedFor: h.VotedFor, commitIndex: h.CommitIndex, lastApplied: applied, log: append([]Entry{{}}, entries...),
 		ctx: ctx, cancel: cancel, applyWake: make(chan struct{}, 1),
-		commitWake: make(chan struct{}, 1), waiters: make(map[uint64]chan uint64),
+		commitWake: make(chan struct{}, 1), submissions: make(chan func()), waiters: make(map[uint64]chan uint64),
 	}
 	var replay chan uint64
 	if applied < h.CommitIndex {

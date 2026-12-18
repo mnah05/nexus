@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -107,6 +108,48 @@ func TestCancelDuringCommitSync(t *testing.T) {
 	}
 	unblock()
 	await(t, func() bool { return n.Status().AppliedIndex == 2 })
+}
+
+func TestCanceledWritesLeaveNoQueueDuringSync(t *testing.T) {
+	n := openTest(t, filepath.Join(t.TempDir(), "raft"), &recordingStore{}, nil)
+	entered, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	n.storage.beforeSync = func(h HardState) error {
+		if h.CommitIndex == 2 {
+			close(entered)
+			<-release
+		}
+		return nil
+	}
+	start(t, n)
+	first := make(chan error, 1)
+	go func() { _, err := n.Submit(t.Context(), Entry{Op: OpSet, Key: "first"}); first <- err }()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("commit never started")
+	}
+	baseline := runtime.NumGoroutine()
+	var callers sync.WaitGroup
+	for range 64 {
+		callers.Go(func() {
+			ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+			defer cancel()
+			if _, err := n.Submit(ctx, Entry{Op: OpSet, Key: "abandoned"}); !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("waiting for admission returned %v", err)
+			}
+		})
+	}
+	callers.Wait()
+	// The test owns this node and runs serially. Allow some unrelated runtime activity.
+	if retained := runtime.NumGoroutine() - baseline; retained > 8 {
+		t.Fatalf("retained %d goroutines for 64 canceled calls while sync was blocked", retained)
+	}
+	unblock()
+	if err := <-first; err != nil || n.Status().LastIndex != 2 {
+		t.Fatal("unexpected write after cancellation", err, n.Status())
+	}
 }
 
 func TestHeartbeatDuringCommitSync(t *testing.T) {

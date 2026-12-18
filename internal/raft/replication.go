@@ -26,15 +26,12 @@ func (n *Node) Submit(ctx context.Context, e Entry) (uint64, error) {
 		return 0, errors.New("raft: invalid client command")
 	}
 	e.Term = n.currentTerm
+	n.mu.Unlock()
 	wait, cancel := context.WithTimeoutCause(ctx, max(time.Second, 10*n.RequestTimeout), ErrNoQuorum)
 	defer cancel()
 	done := make(chan uint64, 1)
-	// Once persistence begins, cancellation can abandon only the waiter.
-	n.wg.Go(func() {
-		n.serial.Lock()
-		defer n.serial.Unlock()
-		n.mu.Lock()
-		defer n.mu.Unlock()
+	// The commit worker takes serial and mu before accepting a write to disk.
+	submit := func() {
 		if wait.Err() != nil || !n.Ready() {
 			return
 		}
@@ -50,8 +47,16 @@ func (n *Node) Submit(ctx context.Context, e Entry) (uint64, error) {
 			n.waiters[e.Idx] = done
 		}
 		n.replicate()
-	})
-	n.mu.Unlock()
+	}
+	// An unbuffered handoff lets canceled callers leave without queuing work.
+	select {
+	case n.submissions <- submit:
+	case <-n.ctx.Done():
+		return 0, n.ctx.Err()
+	case <-wait.Done():
+		return 0, context.Cause(wait)
+	}
+	// Once persistence begins, cancellation abandons only the waiter.
 	select {
 	case idx, applied := <-done:
 		if !applied {
@@ -70,18 +75,22 @@ func (n *Node) Submit(ctx context.Context, e Entry) (uint64, error) {
 	}
 }
 
-// advanceCommit syncs the highest current-term majority index off the heartbeat path.
+// advanceCommit serializes leader writes and syncs the highest current-term majority index.
 func (n *Node) advanceCommit() {
 	matches := make([]uint64, len(n.membership.Voters))
 	for {
+		var submit func()
 		select {
 		case <-n.ctx.Done():
 			return
+		case submit = <-n.submissions:
 		case <-n.commitWake:
 		}
 		n.serial.Lock()
 		n.mu.Lock()
-		if n.Ready() && n.role == Leader {
+		if submit != nil {
+			submit()
+		} else if n.Ready() && n.role == Leader {
 			matches[0] = n.lastIndex()
 			copy(matches[1:], n.matchIndex)
 			slices.Sort(matches)

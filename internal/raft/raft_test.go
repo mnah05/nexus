@@ -215,6 +215,9 @@ func TestCloseDrainsRaftRPCs(t *testing.T) {
 			if inflight.Load() != 0 {
 				t.Fatal("RPC leaked")
 			}
+			if len(n.waiters) != 0 {
+				t.Fatal("closed node retained client waiters")
+			}
 		})
 	}
 }
