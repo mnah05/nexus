@@ -130,6 +130,18 @@
                   <span class="label">HTTP latency</span>
                   <span class="value font-mono" id="ping">–</span>
                 </div>
+                <div class="metric-pair">
+                  <span class="label">last log / commit</span>
+                  <span class="value font-mono" id="logCommit">–</span>
+                </div>
+                <div class="metric-pair">
+                  <span class="label">raft / kv applied</span>
+                  <span class="value font-mono" id="appliedPair">–</span>
+                </div>
+                <div class="metric-pair">
+                  <span class="label">last snapshot</span>
+                  <span class="value font-mono" id="snapIdx">–</span>
+                </div>
               </div>
               <div class="mesh-footer">
                 <div class="node-actions">
@@ -153,10 +165,10 @@
               </div>
             </div>
             <div class="ribbon-card">
-              <span class="ribbon-sub">applied index</span>
+              <span class="ribbon-sub">kv applied cmd idx</span>
               <div class="ribbon-val-row">
                 <span class="ribbon-val font-mono" id="statAppliedIdx">0</span>
-                <span class="ribbon-delta ok">monotonic</span>
+                <span class="ribbon-delta ok" id="statRaftAppliedHint">raft: 0</span>
               </div>
             </div>
             <div class="ribbon-card">

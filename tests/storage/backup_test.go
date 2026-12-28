@@ -10,34 +10,24 @@ import (
 	"time"
 
 	bolt "go.etcd.io/bbolt"
-	"mnah/nexus/internal/raft"
 )
 
-func TestConcurrentAutoBackupMatchesCommittedPrefix(t *testing.T) {
+func TestConcurrentAutoBackupMatchesCommittedState(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "store.db")
 	kv, err := NewKV(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() {
-		_ = kv.Close()
-	}()
+	defer func() { _ = kv.Close() }()
 
-	history := []raft.Entry{
-		{Idx: 1, Term: 1, Op: raft.OpSet, Key: "k1", Val: "v1"},
-		{Idx: 2, Term: 2, Op: raft.OpSet, Key: "k1", Val: "v2"},
-	}
-
-	if err := kv.ApplyRaft(string(history[0].Op), history[0].Idx, history[0].Term, history[0].Key, history[0].Val); err != nil {
+	if err := kv.ApplyCommand("SET", 2, 1, "k1", "v1"); err != nil {
 		t.Fatal(err)
 	}
 
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	var releaseOnce sync.Once
-	releaseWriter := func() {
-		releaseOnce.Do(func() { close(release) })
-	}
+	releaseWriter := func() { releaseOnce.Do(func() { close(release) }) }
 
 	kv.beforeCommit = func() error {
 		close(entered)
@@ -49,7 +39,7 @@ func TestConcurrentAutoBackupMatchesCommittedPrefix(t *testing.T) {
 	var writeErr error
 	go func() {
 		defer close(writeDone)
-		writeErr = kv.ApplyRaft(string(history[1].Op), history[1].Idx, history[1].Term, history[1].Key, history[1].Val)
+		writeErr = kv.ApplyCommand("SET", 5, 2, "k1", "v2")
 	}()
 	defer func() {
 		releaseWriter()
@@ -87,7 +77,7 @@ func TestConcurrentAutoBackupMatchesCommittedPrefix(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	assertBackupState(t, kv.snapPath, history, 1, 1, map[string]string{"k1": "v1"})
+	assertBackupState(t, kv.snapPath, 2, 1, map[string]string{"k1": "v1"})
 
 	releaseWriter()
 	select {
@@ -103,7 +93,7 @@ func TestConcurrentAutoBackupMatchesCommittedPrefix(t *testing.T) {
 		t.Fatalf("manual backup failed: %v", err)
 	}
 
-	assertBackupState(t, kv.snapPath, history, 2, 2, map[string]string{"k1": "v2"})
+	assertBackupState(t, kv.snapPath, 5, 2, map[string]string{"k1": "v2"})
 }
 
 func TestCloseWaitsForScheduledSnapshotLock(t *testing.T) {
@@ -113,7 +103,7 @@ func TestCloseWaitsForScheduledSnapshotLock(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := kv.ApplyRaft("SET", 1, 1, "k1", "v1"); err != nil {
+	if err := kv.ApplyCommand("SET", 1, 1, "k1", "v1"); err != nil {
 		_ = kv.Close()
 		t.Fatal(err)
 	}
@@ -168,12 +158,12 @@ func TestCloseWaitsForScheduledSnapshotLock(t *testing.T) {
 	if err := kv.Snapshot(); !errors.Is(err, ErrClosed) {
 		t.Fatalf("Snapshot after Close = %v, want %v", err, ErrClosed)
 	}
-	if err := kv.db.View(func(*bolt.Tx) error { return nil }); !errors.Is(err, bolt.ErrDatabaseNotOpen) {
-		t.Fatalf("db.View after Close = %v, want %v", err, bolt.ErrDatabaseNotOpen)
+	if kv.db != nil {
+		t.Fatal("expected db handle cleared after Close")
 	}
 }
 
-func assertBackupState(t *testing.T, snapPath string, history []raft.Entry, wantIdx, wantTerm uint64, wantData map[string]string) {
+func assertBackupState(t *testing.T, snapPath string, wantIdx, wantTerm uint64, wantData map[string]string) {
 	t.Helper()
 	bkp, err := NewKV(snapPath)
 	if err != nil {
@@ -194,7 +184,10 @@ func assertBackupState(t *testing.T, snapPath string, history []raft.Entry, want
 	if got := bkp.List(); !reflect.DeepEqual(got, wantData) {
 		t.Fatalf("backup List = %v, want %v", got, wantData)
 	}
-	if err := bkp.ValidateHistory(history); err != nil {
-		t.Fatalf("backup ValidateHistory failed: %v", err)
+	if err := bkp.view(func(tx *bolt.Tx) error {
+		_, err := readMeta(tx)
+		return err
+	}); err != nil {
+		t.Fatalf("backup readMeta failed: %v", err)
 	}
 }

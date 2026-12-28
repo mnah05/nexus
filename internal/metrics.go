@@ -5,6 +5,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"mnah/nexus/internal/consensus"
 )
 
 // Metrics collects runtime operational metrics for the Nexus KV service.
@@ -69,8 +71,8 @@ func (m *Metrics) IncList() { m.opLists.Add(1) }
 // IncSnapshot increments the snapshot operation counter.
 func (m *Metrics) IncSnapshot() { m.opSnapshots.Add(1) }
 
-// summaryWithStats returns metrics including KV storage stats, or an error if stats cannot be read.
-func (m *Metrics) summaryWithStats(kv *KV) (map[string]any, error) {
+// summaryWithStats returns metrics including KV storage and HashiCorp Raft stats.
+func (m *Metrics) summaryWithStats(kv *KV, node *consensus.Node) (map[string]any, error) {
 	m.mu.RLock()
 	endpointsCopy := maps.Clone(m.endpointHits)
 	m.mu.RUnlock()
@@ -105,6 +107,25 @@ func (m *Metrics) summaryWithStats(kv *KV) (map[string]any, error) {
 			"applied_index": appliedIdx,
 			"interval_secs": int(kv.Interval() / time.Second),
 			"is_closed":     kv.Closed(),
+		}
+	}
+	if node != nil {
+		st := node.Status()
+		summary["raft"] = map[string]any{
+			"node_id":             st.ID,
+			"role":                st.Role,
+			"term":                st.Term,
+			"leader":              st.Leader,
+			"leader_id":           st.LeaderID,
+			"last_log_index":      st.LastLogIndex,
+			"commit_index":        st.CommitIndex,
+			"raft_applied_index":  st.RaftAppliedIndex,
+			"kv_applied_index":    st.KVAppliedIndex,
+			"last_snapshot_index": st.LastSnapshotIndex,
+			"fsm_pending":         st.FSMPending,
+			"members":             len(st.Members),
+			"writable":            st.Writable,
+			"unavailable":         st.Unavailable,
 		}
 	}
 	return summary, nil

@@ -10,9 +10,60 @@ import (
 	"os"
 	"strconv"
 	"unicode/utf8"
-
-	"mnah/nexus/internal/raft"
 )
+
+const (
+	legacyOpSet  = "SET"
+	legacyOpDel  = "DEL"
+	legacyOpNoop = "NOOP"
+)
+
+type legacyEntry struct {
+	Idx  uint64
+	Term uint64
+	Op   string
+	Key  string
+	Val  string
+}
+
+type legacyHardState struct {
+	NodeID      string
+	ClusterID   string
+	CurrentTerm uint64
+	VotedFor    string
+	CommitIndex uint64
+	Log         []legacyEntry
+}
+
+func legacyStateAt(entries []legacyEntry) map[string]string {
+	state := make(map[string]string)
+	for _, entry := range entries {
+		switch entry.Op {
+		case legacyOpSet:
+			state[entry.Key] = entry.Val
+		case legacyOpDel:
+			delete(state, entry.Key)
+		case legacyOpNoop:
+		}
+	}
+	return state
+}
+
+func validLegacyEntry(e legacyEntry) bool {
+	if e.Idx == 0 || e.Term == 0 {
+		return false
+	}
+	switch e.Op {
+	case legacyOpNoop:
+		return e.Key == "" && e.Val == ""
+	case legacyOpSet:
+		return e.Key != ""
+	case legacyOpDel:
+		return e.Key != "" && e.Val == ""
+	default:
+		return false
+	}
+}
 
 // Snapshot is the legacy on-disk JSON wire format: a full copy of the
 // key-value map along with the last applied WAL index and term.
@@ -23,8 +74,8 @@ type Snapshot[V any] struct {
 }
 
 // LoadSnapshot restores a legacy Snapshot from path. If no snapshot file
-// exists, it returns an empty Snapshot with nil error, so offline export and
-// migration can fall back to the WAL.
+// exists, it returns an empty Snapshot with nil error, so offline export can
+// fall back to the WAL.
 func LoadSnapshot[V any](path string) (Snapshot[V], error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -52,9 +103,9 @@ func LoadSnapshot[V any](path string) (Snapshot[V], error) {
 }
 
 // readRecords parses a legacy CSV WAL stream into contiguous entries.
-func readRecords(src io.Reader) ([]raft.Entry, error) {
+func readRecords(src io.Reader) ([]legacyEntry, error) {
 	r := csv.NewReader(src)
-	var entries []raft.Entry
+	var entries []legacyEntry
 
 	for {
 		rec, err := r.Read()
@@ -76,21 +127,21 @@ func readRecords(src io.Reader) ([]raft.Entry, error) {
 	return entries, nil
 }
 
-func entryFromRecord(rec []string) (raft.Entry, error) {
+func entryFromRecord(rec []string) (legacyEntry, error) {
 	if len(rec) != 5 {
-		return raft.Entry{}, fmt.Errorf("wal: malformed record, want 5 fields got %d", len(rec))
+		return legacyEntry{}, fmt.Errorf("wal: malformed record, want 5 fields got %d", len(rec))
 	}
 	idx, err := strconv.ParseUint(rec[0], 10, 64)
 	if err != nil {
-		return raft.Entry{}, fmt.Errorf("wal: bad idx: %w", err)
+		return legacyEntry{}, fmt.Errorf("wal: bad idx: %w", err)
 	}
 	term, err := strconv.ParseUint(rec[2], 10, 64)
 	if err != nil {
-		return raft.Entry{}, fmt.Errorf("wal: bad term: %w", err)
+		return legacyEntry{}, fmt.Errorf("wal: bad term: %w", err)
 	}
-	return raft.Entry{
+	return legacyEntry{
 		Idx:  idx,
-		Op:   raft.OpType(rec[1]),
+		Op:   rec[1],
 		Term: term,
 		Key:  rec[3],
 		Val:  rec[4],

@@ -9,15 +9,17 @@ import (
 	"strings"
 
 	"github.com/labstack/echo/v4"
-	bolt "go.etcd.io/bbolt"
 
-	"mnah/nexus/internal/raft"
+	"mnah/nexus/internal/consensus"
 )
 
 func (s *apiServer) writeRaftError(c echo.Context, err error) error {
-	st := s.raft.Status()
-	if (err == nil || errors.Is(err, raft.ErrNotLeader)) && st.Role == raft.Follower && st.LeaderID != "" {
-		return c.JSON(http.StatusForbidden, errorResponse{Error: "not leader", Leader: st.LeaderID})
+	leader := s.raft.LeaderHTTPAddr()
+	if (err == nil || errors.Is(err, consensus.ErrNotLeader)) && !s.raft.IsLeader() && leader != "" {
+		return c.JSON(http.StatusForbidden, errorResponse{Error: "not leader", Leader: leader})
+	}
+	if errors.Is(err, consensus.ErrNotLeader) {
+		return c.JSON(http.StatusForbidden, errorResponse{Error: "not leader", Leader: leader})
 	}
 	return c.JSON(http.StatusServiceUnavailable, errorResponse{Error: "Raft unavailable"})
 }
@@ -46,18 +48,6 @@ func validateKey(key string) error {
 func validateVal(val string) error {
 	if len(val) > MaxValLength {
 		return fmt.Errorf("val exceeds maximum length of %d bytes", MaxValLength)
-	}
-	return nil
-}
-
-// validateRaftEntry rejects only entries that exceed bbolt's key/value size limits.
-// All structural and semantic validation is left to Raft.
-func validateRaftEntry(e raft.Entry) error {
-	if len(e.Key) > bolt.MaxKeySize {
-		return fmt.Errorf("key exceeds bbolt maximum size of %d bytes", bolt.MaxKeySize)
-	}
-	if len(e.Val) > bolt.MaxValueSize {
-		return fmt.Errorf("val exceeds bbolt maximum size of %d bytes", bolt.MaxValueSize)
 	}
 	return nil
 }

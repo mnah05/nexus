@@ -8,7 +8,7 @@ import (
 	"github.com/labstack/echo/v4"
 	"github.com/labstack/echo/v4/middleware"
 
-	"mnah/nexus/internal/raft"
+	"mnah/nexus/internal/consensus"
 	"mnah/nexus/web"
 )
 
@@ -19,7 +19,7 @@ const (
 	MaxValLength = 1024 * 1024
 	// MaxBodyBytes limits HTTP request bodies to 8 MB to prevent memory exhaustion.
 	MaxBodyBytes = 8 * 1024 * 1024
-	// maxSmallBodyBytes limits small control/vote JSON bodies to 64 KB.
+	// maxSmallBodyBytes limits small control JSON bodies to 64 KB.
 	maxSmallBodyBytes = 64 * 1024
 	// statusClientClosedRequest records when a client cancels before a response is written.
 	statusClientClosedRequest = 499
@@ -27,14 +27,14 @@ const (
 
 type apiServer struct {
 	kv      *KV
-	raft    *raft.Node
+	raft    *consensus.Node
 	metrics *Metrics
 }
 
-// NewRouter wires every HTTP endpoint backed by the KV service and recovered Raft node.
-func NewRouter(kv *KV, raftNode *raft.Node) http.Handler {
+// NewRouter wires every HTTP endpoint backed by the KV service and HashiCorp Raft node.
+func NewRouter(kv *KV, raftNode *consensus.Node) http.Handler {
 	if kv == nil || raftNode == nil || !raftNode.Ready() {
-		panic("NewRouter needs a recovered Raft node and KV")
+		panic("NewRouter needs a ready Raft node and KV")
 	}
 	s := &apiServer{kv: kv, raft: raftNode, metrics: GlobalMetrics}
 
@@ -86,18 +86,16 @@ func NewRouter(kv *KV, raftNode *raft.Node) http.Handler {
 	e.GET("/readyz", s.handleReadyz)
 	e.GET("/metrics", s.handleMetrics)
 
-	// Raft RPC
+	// Raft status
 	e.GET("/raft/status", s.handleRaftStatus)
-	e.POST("/raft/request-vote", s.handleRequestVote)
-	e.POST("/raft/append-entries", s.handleAppendEntries)
 
 	// Key-value API
 	e.GET("/get", s.handleGet)
 	e.GET("/list", s.handleList)
-	e.POST("/set", s.handleMutation(raft.OpSet))
-	e.POST("/del", s.handleMutation(raft.OpDel))
+	e.POST("/set", s.handleMutation(consensus.OpSet))
+	e.POST("/del", s.handleMutation(consensus.OpDel))
 
-	// Snapshot administration
+	// Backup snapshot administration
 	e.POST("/snapshot", s.handleSnapshot)
 	e.POST("/config/snapshot", s.handleConfigSnapshot)
 	return e

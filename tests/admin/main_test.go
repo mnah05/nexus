@@ -3,18 +3,21 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"mnah/nexus/internal/raft"
 )
 
 func TestRunCheckValidDeployment(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "deployment.json")
-	content := `["localhost:8001","localhost:8002","localhost:8003"]`
+	content := `[
+		{"id":"node1","http_addr":"127.0.0.1:8001","raft_addr":"127.0.0.1:9001"},
+		{"id":"node2","http_addr":"127.0.0.1:8002","raft_addr":"127.0.0.1:9002"},
+		{"id":"node3","http_addr":"127.0.0.1:8003","raft_addr":"127.0.0.1:9003"}
+	]`
 	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -22,7 +25,7 @@ func TestRunCheckValidDeployment(t *testing.T) {
 	if err := run([]string{"check", path}, &out); err != nil {
 		t.Fatalf("run check returned error: %v", err)
 	}
-	if !strings.Contains(out.String(), "localhost:8001") {
+	if !strings.Contains(out.String(), "node1") || !strings.Contains(out.String(), "9001") {
 		t.Fatalf("unexpected output: %s", out.String())
 	}
 }
@@ -50,44 +53,36 @@ func TestRunRejectsInvalidImportJSON(t *testing.T) {
 	}
 }
 
-func TestRunMigrateCommand(t *testing.T) {
+func TestRunExportLegacyRaft(t *testing.T) {
 	dir := t.TempDir()
 	base := filepath.Join(dir, "node")
-	if err := os.WriteFile(base, nil, 0600); err != nil {
-		t.Fatal(err)
-	}
-	m, err := raft.NewMembership("127.0.0.1:8001", []string{"127.0.0.1:8002"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	data, err := json.Marshal(raft.HardState{
-		NodeID:    m.ID,
-		ClusterID: m.ClusterID,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(base+".raft", data, 0600); err != nil {
+	raw := `{
+		"NodeID": "127.0.0.1:8001",
+		"ClusterID": "abc",
+		"CurrentTerm": 2,
+		"VotedFor": "127.0.0.1:8001",
+		"CommitIndex": 4,
+		"Log": [
+			{"Idx": 1, "Term": 1, "Op": "NOOP", "Key": "", "Val": ""},
+			{"Idx": 2, "Term": 1, "Op": "SET", "Key": "a", "Val": "1"},
+			{"Idx": 3, "Term": 2, "Op": "SET", "Key": "b", "Val": "2"},
+			{"Idx": 4, "Term": 2, "Op": "DEL", "Key": "a", "Val": ""},
+			{"Idx": 5, "Term": 2, "Op": "SET", "Key": "uncommitted", "Val": "nope"}
+		]
+	}`
+	if err := os.WriteFile(base+".raft", []byte(raw), 0600); err != nil {
 		t.Fatal(err)
 	}
 	var out bytes.Buffer
-	// Missing args should fail with usage error.
-	if err := run([]string{"migrate", base}, &out); err == nil {
-		t.Fatal("expected usage error for missing node ID")
+	if err := run([]string{"export-raft", base}, &out); err != nil {
+		t.Fatalf("export-raft failed: %v", err)
 	}
-	// Invalid node address should fail.
-	if err := run([]string{"migrate", base, "bad-addr", "127.0.0.1:8002"}, &out); err == nil {
-		t.Fatal("expected error for invalid node address")
+	var got map[string]string
+	if err := json.Unmarshal(out.Bytes(), &got); err != nil {
+		t.Fatalf("unmarshal export-raft output: %v", err)
 	}
-	// Wrong cluster ID (missing peer) should fail cleanly via Migrate validation.
-	if err := run([]string{"migrate", base, "127.0.0.1:8001"}, &out); err == nil {
-		t.Fatal("expected error for mismatched cluster ID")
-	}
-	// Matching membership succeeds and creates base.db.
-	if err := run([]string{"migrate", base, "127.0.0.1:8001", "127.0.0.1:8002"}, &out); err != nil {
-		t.Fatalf("run migrate failed: %v", err)
-	}
-	if _, err := os.Stat(base + ".db"); err != nil {
-		t.Fatalf("expected migrated db at %s.db: %v", base, err)
+	want := map[string]string{"b": "2"}
+	if !maps.Equal(got, want) {
+		t.Fatalf("export-raft got %v, want %v", got, want)
 	}
 }

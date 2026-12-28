@@ -1,206 +1,142 @@
 # Nexus KV
 
-A persistent, distributed key-value store built with Go, Raft consensus, durable `bbolt` (v1.5.1) storage, Labstack Echo HTTP routing, and an embedded web dashboard.
+A persistent, distributed key-value store built with Go, **HashiCorp Raft** consensus (`github.com/hashicorp/raft` + `github.com/hashicorp/raft-boltdb/v2`), durable `bbolt` (v1.5.1) storage, Labstack Echo HTTP routing, and an embedded web dashboard.
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for the storage schema, durability model, backup/restore behavior, and request flow.
+> The previous custom educational Raft implementation is preserved on the `legacy-custom-raft` Git branch.
 
-## Demo
+## Architecture
 
-[Watch the Nexus demo video on Vimeo](https://vimeo.com/1224922983?share=copy&fl=sv&fe=ci)
+Each node runs the same stack:
 
-### Option 1: Using `make` (3-node demo + Web UI)
-
-```sh
-make cluster-start   # Builds nexus-server and starts 3 nodes on :8001, :8002, :8003 (NEXUS_DEMO=1)
-make open-ui         # Opens http://localhost:8001 in your browser
-make cluster-status  # Checks role/term/leader of all 3 nodes
-make cluster-stop    # Stops the cluster
-make cluster-clean   # Stops the cluster and deletes /tmp/nexus_cluster
-```
-
-`NEXUS_DEMO=1` enables the dashboard's local `/admin/*` demo controls only for the `/tmp/nexus_cluster` 3-node layout; normal deployments omit `NEXUS_DEMO`.
-
-### Option 2: Manually in 3 terminals
-
-Build the binary and create separate data directories:
-
-```sh
-go build -o nexus-server .
-mkdir -p data/node1 data/node2 data/node3
-```
-
-Start each node in its own terminal (passing `BASE` as the first argument):
-
-```sh
-# Terminal 1
-PORT=8001 ./nexus-server data/node1/wal.log localhost:8001 localhost:8002,localhost:8003
-
-# Terminal 2
-PORT=8002 ./nexus-server data/node2/wal.log localhost:8002 localhost:8001,localhost:8003
-
-# Terminal 3
-PORT=8003 ./nexus-server data/node3/wal.log localhost:8003 localhost:8001,localhost:8002
-```
-
-Test the cluster with `curl`:
-
-```sh
-# Find the leader (look for "writable":true)
-curl -s localhost:8001/raft/status
-curl -s localhost:8002/raft/status
-curl -s localhost:8003/raft/status
-
-# Write to the leader (e.g. if :8001 is leader)
-curl -X POST localhost:8001/set -H "Content-Type: application/json" -d '{"key":"name","val":"nexus"}'
-
-# Read from any node (local read from BASE.db; may be stale, not linearizable)
-curl "localhost:8002/get?key=name"
-```
+- **HTTP server**: Echo v4 (`GET /get`, `GET /list`, `POST /set`, `POST /del`, `GET /raft/status`, `POST /snapshot`, `POST /config/snapshot`, `GET /healthz`, `GET /readyz`, `GET /metrics`, embedded dashboard at `/`)
+- **Consensus**: HashiCorp Raft over TCP transport with `FileSnapshotStore`
+- **Raft log & stable store**: `raft-boltdb/v2` (`raft.db`)
+- **KV state machine**: Existing `bbolt` database (`kv.db`, schema v2), rebuilt cleanly on startup from Raft snapshots and committed log replay
+- **Serialization**: JSON `Command` (`SET` / `DEL`)
 
 ## Quick Start
+
+### Option 1: Single node (`make run`)
 
 ```sh
 make run
 ```
 
-`make run` starts a one-voter Raft node on `127.0.0.1:8080` using base path `wal.log` (`wal.log.db`, `wal.log.raft`, and backup `wal.log.db.snap`). It elects itself, commits an initial `NOOP`, and routes all writes through Raft.
+Starts a single-node HashiCorp Raft server on HTTP `127.0.0.1:8080` and Raft TCP `127.0.0.1:9080` with data in `./data/node1`.
 
 ```sh
 curl -s http://127.0.0.1:8080/raft/status
-curl -s -X POST localhost:8080/set -H 'Content-Type: application/json' -d '{"key":"color","val":"blue"}'
-curl -s 'localhost:8080/get?key=color'
+curl -s -X POST http://127.0.0.1:8080/set -H 'Content-Type: application/json' -d '{"key":"name","val":"nauman"}'
+curl -s 'http://127.0.0.1:8080/get?key=name'
 ```
 
-The write returns `ok`, the log index `idx`, and the key and value. The read returns `{"key":"color","val":"blue"}`.
-
-### Deployment manifest
-
-Validate a deployment manifest (a JSON array of node `host:port` addresses) with `nexus-admin`:
+### Option 2: 3-node local demo (`make cluster-start`)
 
 ```sh
-echo '["localhost:8001","localhost:8002","localhost:8003"]' > cluster.json
-go run ./cmd/nexus-admin check cluster.json
+make cluster-start   # HTTP :8001-:8003, Raft TCP :9001-:9003 (NEXUS_DEMO=1)
+make open-ui         # Opens http://localhost:8001
+make cluster-status  # Checks roles, terms, leader, and Raft/KV indexes
+make cluster-stop    # Stops the demo cluster
+make cluster-clean   # Stops and removes /tmp/nexus_cluster
 ```
 
-Pass `NEXUS_MEMBERSHIP=cluster.json` to each node so startup verifies its local `NODE_ID` and `PEERS` derive the same `cluster_id`.
+### Option 3: Manually in 3 terminals
 
-Docker Compose is also supported:
+```sh
+go build -o nexus-server .
+MEMBERS="node1=127.0.0.1:8001@127.0.0.1:9001,node2=127.0.0.1:8002@127.0.0.1:9002,node3=127.0.0.1:8003@127.0.0.1:9003"
+
+# Terminal 1 (bootstrap once on fresh cluster)
+NODE_ID=node1 HTTP_ADDR=127.0.0.1:8001 RAFT_ADDR=127.0.0.1:9001 DATA_DIR=./data/node1 CLUSTER_MEMBERS="$MEMBERS" BOOTSTRAP=true ./nexus-server
+
+# Terminal 2
+NODE_ID=node2 HTTP_ADDR=127.0.0.1:8002 RAFT_ADDR=127.0.0.1:9002 DATA_DIR=./data/node2 CLUSTER_MEMBERS="$MEMBERS" BOOTSTRAP=false ./nexus-server
+
+# Terminal 3
+NODE_ID=node3 HTTP_ADDR=127.0.0.1:8003 RAFT_ADDR=127.0.0.1:9003 DATA_DIR=./data/node3 CLUSTER_MEMBERS="$MEMBERS" BOOTSTRAP=false ./nexus-server
+```
+
+`raft.HasExistingState()` prevents accidental re-bootstrapping on restart.
+
+### Option 4: Docker Compose
 
 ```sh
 make docker-up
 make docker-down
 ```
 
-## Path Layout
+## Configuration
 
-The server CLI argument `BASE` (default `wal.log`) is unchanged:
+| Env var | Default | Description |
+| :--- | :--- | :--- |
+| `NODE_ID` | `node1` | Stable Raft server ID |
+| `HTTP_ADDR` | `127.0.0.1:8080` (or `127.0.0.1:$PORT`) | HTTP API listen address |
+| `RAFT_ADDR` | HTTP port + 1000 | Raft TCP transport bind address |
+| `ADVERTISE_ADDR` | `RAFT_ADDR` | Raft TCP advertise address |
+| `DATA_DIR` | `./data/$NODE_ID` | Per-node data directory |
+| `BOOTSTRAP` | `false` (auto `true` for single node) | Bootstrap fresh static cluster |
+| `CLUSTER_MEMBERS` | single node | `id=http_addr@raft_addr,...` |
+| `NEXUS_MEMBERSHIP` | empty | Path to JSON array of `{"id","http_addr","raft_addr"}` |
 
-| Path | Role |
-| :--- | :--- |
-| `BASE.db` | Authoritative `bbolt` database for applied KV data, metadata watermark, and history digest |
-| `BASE.raft` | Raft hard state and log (unchanged format) |
-| `BASE.db.snap` | Point-in-time atomic `bbolt` backup written via `Tx.WriteTo` (temp file + rename) |
-| `BASE` | Legacy CSV WAL (left untouched after migration) |
-| `BASE.snap` | Legacy JSON snapshot (left untouched after migration) |
+## Disk Layout
 
-Startup preflight fails closed on incomplete pairs, orphan backups (`BASE.db.snap` without `BASE.db` and `BASE.raft`), non-regular files, and legacy data without `BASE.db` (requiring explicit offline migration). An empty standalone zero-byte `BASE` with no other files is permitted as a fresh-node exception. Once both `BASE.db` and `BASE.raft` exist, the new pair is authoritative and legacy `BASE` / `BASE.snap` files remain untouched.
-
-## Migration (Legacy to bbolt)
-
-1. **Stop the cluster cleanly** so all voters are offline and no writes are in flight.
-2. **Back up existing files** (`BASE`, `BASE.snap`, and `BASE.raft`) for every node.
-3. **Migrate each node offline** (`nexus-admin migrate BASE NODE_ID [PEERS]`):
-
-```sh
-go run ./cmd/nexus-admin migrate data/node1/wal.log localhost:8001 localhost:8002,localhost:8003
+```text
+data/node1/
+├── kv.db        # Applied KV data & schema v2 watermark (rebuilt on startup)
+├── kv.db.snap   # Optional manual/periodic bbolt backup via Tx.WriteTo
+├── raft.db      # HashiCorp Raft log & stable store (raft-boltdb/v2)
+└── snapshots/   # HashiCorp Raft FSM snapshots (FileSnapshotStore)
 ```
-
-`internal.Migrate` validates the retained legacy CSV WAL and optional JSON snapshot against `BASE.raft` (including final-state comparison), preserves the exact applied watermark even when `commitIndex` is ahead, and calls `internal.InstallDatabase` to publish a verified `BASE.db` without overwriting an existing file. Legacy `BASE` and `BASE.snap` remain untouched. Migration cannot prove history that was already compacted into a legacy snapshot.
-4. **Restart the cluster** with the same `BASE`, `PORT`, `NODE_ID`, and `PEERS` arguments.
-
-## Export, Import, and Verification
-
-`export` is for **standalone term-zero legacies only** (it rejects `.raft`/`.raft.log` files and non-zero snapshot/entry terms). Use `import` and `verify` against an empty, caught-up writable leader (64 MB JSON file/response limit):
-
-```sh
-go run ./cmd/nexus-admin export SOURCE_WAL > dump.json
-go run ./cmd/nexus-admin import http://127.0.0.1:8001 dump.json
-go run ./cmd/nexus-admin verify http://127.0.0.1:8001 dump.json
-```
-
-## Backups, Config, and Restore
-
-- **Manual backup**: `POST /snapshot` on the leader writes a consistent online `bbolt` backup to `BASE.db.snap` via `Tx.WriteTo` (temp file, `fsync`, atomic rename, parent dir `fsync`).
-- **Automatic backup**: Each node starts with a 5 min default backup interval. `POST /config/snapshot` is **leader-only**, accepts `{"interval_secs": N}` (`0` disables automatic backups), and is **non-persistent** (resets to 5 min on restart).
-- **No compaction or `InstallSnapshot`**: Backups do not compact `BASE.db` or `BASE.raft`, and Raft does not send `InstallSnapshot` RPCs.
-- **Rollback vs recovery after elections**: Before restarting a node, restore only a **matching stopped-node** `BASE.db` + `BASE.raft` pair taken together. After cluster elections or new writes, rolling back a node to older files risks lost acknowledged writes, stale terms, or divergent history (rejected by startup digest validation).
-
-## Limits and Read Consistency
-
-- **Limits**: key `1 KB` (`1024` B), value `1 MB`, mutation body `8 MB`, control/vote JSON `64 KB`, Raft `AppendEntries` `8 MB`, `nexus-admin` JSON `64 MB`, `bbolt` lock timeout `1s`.
-- **Reads**: `GET /get` and `GET /list` are local `bbolt` MVCC reads with no leader check or read-index barrier—reads may be stale and are **not linearizable**.
 
 ## API
 
 | Method | Endpoint | Purpose |
 | :--- | :--- | :--- |
 | `GET` | `/` | Web dashboard |
-| `GET` | `/get?key=<k>` | Local read from `BASE.db` (may be stale) |
-| `GET` | `/list` | Local listing of all values from `BASE.db` (may be stale) |
-| `POST` | `/set` | Replicated leader write |
+| `GET` | `/get?key=<k>` | Local read from `kv.db` (may be stale) |
+| `GET` | `/list` | Local listing from `kv.db` (may be stale) |
+| `POST` | `/set` | Replicated leader write (`403` with leader HTTP address on followers) |
 | `POST` | `/del` | Replicated leader delete |
-| `POST` | `/snapshot` | Write atomic `BASE.db.snap` backup (leader only) |
-| `POST` | `/config/snapshot` | Set backup interval (`interval_secs`, `0` disables; leader only, non-persistent) |
-| `GET` | `/raft/status` | Raft state and leader |
-| `POST` | `/raft/request-vote` | Raft `RequestVote` RPC |
-| `POST` | `/raft/append-entries` | Raft `AppendEntries` RPC |
-| `GET` | `/healthz` | Health check |
+| `POST` | `/snapshot` | Write atomic `kv.db.snap` backup (leader only) |
+| `POST` | `/config/snapshot` | Set backup interval (`interval_secs`, `0` disables; leader only) |
+| `GET` | `/raft/status` | Role, term, leader, log/commit/Raft-applied/KV-applied/snapshot indexes, members |
+| `GET` | `/healthz` | Health check (`503` on shutdown or fatal storage error) |
 | `GET` | `/readyz` | Readiness check |
-| `GET` | `/metrics` | Operational metrics (includes `kv.applied_index`) |
+| `GET` | `/metrics` | Operational metrics including `kv` and `raft` stats |
 
-## Where things live
+Custom RPC endpoints (`POST /raft/request-vote` and `POST /raft/append-entries`) have been removed in favor of HashiCorp Raft's TCP transport.
 
-| Area | File(s) |
-| :--- | :--- |
-| Server entrypoint & preflight | `main.go` |
-| Local demo `/admin/*` controls | `demo.go` |
-| Admin CLI (`check`, `migrate`, `export`, `import`, `verify`) | `cmd/nexus-admin/main.go` |
-| Routes & static asset wiring (Echo) | `internal/routes.go` |
-| HTTP handlers (KV, backups, Raft RPCs, health, metrics) | `internal/handlers.go` |
-| Middleware (logging, request ID, CORS) | `internal/middleware.go` |
-| Strict JSON decoding & UTF-8 / surrogate checks | `internal/json.go` |
-| KV service, reads, Raft apply, backup timer | `internal/kv.go` |
-| `bbolt` schema, metadata watermark, history digest | `internal/database.go` |
-| Atomic `bbolt` backup writer | `internal/snapshot.go` |
-| Metrics (`GlobalMetrics`) | `internal/metrics.go` |
-| Offline migration & legacy export | `internal/migration.go`, `internal/legacy.go` |
-| Raft consensus engine | `internal/raft/` (`node.go`, `election.go`, `replication.go`, `storage.go`, `transport.go`, `membership.go`, `types.go`) |
-| Embedded web dashboard | `web/embed.go`, `web/index.html`, `web/app.css`, `web/app.js` |
+## Offline Migration from Custom Raft
 
-## Development & Testing
-
-All `*_test.go` files live under `tests/` so production directories contain no test files or symlinks:
-
-| Test package | Production package | Contents |
-| :--- | :--- | :--- |
-| `tests/server` | `.` (`main`) | `main_test.go` + symlinks to `../../main.go`, `../../demo.go` |
-| `tests/admin` | `cmd/nexus-admin` (`main`) | `main_test.go` + symlink to `../../cmd/nexus-admin/main.go` |
-| `tests/storage` | `internal` | `*_test.go` + symlinks to `../../internal/*.go` |
-| `tests/raft` | `internal/raft` | `raft_test.go` + symlinks to `../../internal/raft/*.go` |
-
-Each `tests/*` directory uses relative symlinks to its corresponding production `.go` files (no copies) so Go tests retain access to unexported identifiers and `go test ./...` runs each suite once without duplicate execution.
+The legacy `.raft` format is incompatible with `raft-boltdb/v2`. Migrate offline:
 
 ```sh
-# List all tests and benchmarks
-go test -list . ./...
+# Validate a deployment manifest
+go run ./cmd/nexus-admin check cluster.json
 
-# Run all tests with the race detector
+# Export standalone legacy WAL (term 0) OR legacy custom-Raft .raft state
+go run ./cmd/nexus-admin export SOURCE_WAL > dump.json
+go run ./cmd/nexus-admin export-raft SOURCE_BASE > dump.json
+
+# Initialize a fresh HashiCorp Raft cluster, import via leader, verify all nodes
+go run ./cmd/nexus-admin import http://127.0.0.1:8001 dump.json
+go run ./cmd/nexus-admin verify http://127.0.0.1:8001 dump.json
+go run ./cmd/nexus-admin verify http://127.0.0.1:8002 dump.json
+go run ./cmd/nexus-admin verify http://127.0.0.1:8003 dump.json
+```
+
+## Layout
+
+- `internal/consensus/` — `command.go`, `config.go`, `fsm.go`, `membership.go`, `node.go`, `snapshot.go`, `status.go`
+- `internal/` — `kv.go`, `database.go`, `snapshot.go`, `handlers.go`, `routes.go`, `middleware.go`, `metrics.go`, `json.go`, `legacy.go`, `migration.go`
+- `cmd/nexus-admin/` — `check`, `export`, `export-raft`, `import`, `verify`
+- `tests/` — `consensus/`, `storage/`, `server/`, `admin/` (symlinked to production files so `go test -race ./...` tests unexported internals cleanly)
+- `web/` — embedded dashboard updated with Raft/KV applied indexes, snapshot index, and cluster members
+
+## Testing
+
+```sh
+go vet ./...
 go test -v -race ./...
-
-# Run storage benchmarks
 go test -run=^$ -bench=. -benchmem ./tests/storage
-
-# Collect coverage filtered to tests/... to avoid double-counting production source
-go test -coverpkg=./tests/... -coverprofile=coverage.out ./tests/...
-go tool cover -func=coverage.out
 ```

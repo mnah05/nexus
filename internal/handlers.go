@@ -9,7 +9,7 @@ import (
 
 	"github.com/labstack/echo/v4"
 
-	"mnah/nexus/internal/raft"
+	"mnah/nexus/internal/consensus"
 )
 
 type errorResponse struct {
@@ -24,20 +24,6 @@ type healthResponse struct {
 type readyResponse struct {
 	Status   string `json:"status"`
 	Writable bool   `json:"writable"`
-}
-
-type raftStatusResponse struct {
-	ID           string   `json:"id"`
-	Role         string   `json:"role"`
-	Term         uint64   `json:"term"`
-	Leader       string   `json:"leader"`
-	Peers        []string `json:"peers"`
-	ClusterID    string   `json:"cluster_id"`
-	Writable     bool     `json:"writable"`
-	LastIndex    uint64   `json:"last_index"`
-	CommitIndex  uint64   `json:"commit_index"`
-	AppliedIndex uint64   `json:"applied_index"`
-	AppliedTerm  uint64   `json:"applied_term"`
 }
 
 type kvResponse struct {
@@ -74,14 +60,14 @@ type snapshotConfigResponse struct {
 // --- Health & observability ---
 
 func (s *apiServer) handleHealthz(c echo.Context) error {
-	if !s.raft.Ready() || s.kv.Closed() {
+	if !s.raft.Ready() || s.kv.Closed() || s.kv.Failure() != nil {
 		return c.JSON(http.StatusServiceUnavailable, errorResponse{Error: "node unavailable"})
 	}
 	return c.JSON(http.StatusOK, healthResponse{Status: "healthy"})
 }
 
 func (s *apiServer) handleReadyz(c echo.Context) error {
-	if !s.raft.Ready() {
+	if !s.raft.Ready() || s.kv.Failure() != nil {
 		return c.JSON(http.StatusServiceUnavailable, errorResponse{Error: "Raft unavailable"})
 	}
 	if s.kv.Closed() {
@@ -94,66 +80,24 @@ func (s *apiServer) handleReadyz(c echo.Context) error {
 }
 
 func (s *apiServer) handleMetrics(c echo.Context) error {
-	summary, err := s.metrics.summaryWithStats(s.kv)
+	summary, err := s.metrics.summaryWithStats(s.kv, s.raft)
 	if err != nil {
 		return writeStorageError(c, "stats", err)
 	}
 	return c.JSON(http.StatusOK, summary)
 }
 
-// --- Raft RPC ---
+// --- Raft status ---
 
 func (s *apiServer) handleRaftStatus(c echo.Context) error {
-	st := s.raft.Status()
-	return c.JSON(http.StatusOK, raftStatusResponse{
-		ID:           st.ID,
-		Role:         st.Role.String(),
-		Term:         st.Term,
-		Leader:       st.LeaderID,
-		Peers:        st.Peers,
-		ClusterID:    st.ClusterID,
-		Writable:     st.Writable,
-		LastIndex:    st.LastIndex,
-		CommitIndex:  st.CommitIndex,
-		AppliedIndex: st.AppliedIndex,
-		AppliedTerm:  st.AppliedTerm,
-	})
-}
-
-func (s *apiServer) handleRequestVote(c echo.Context) error {
-	var args raft.VoteArgs
-	if err := decodeStrictJSON(c.Response(), c.Request(), maxSmallBodyBytes, &args); err != nil {
-		return c.JSON(http.StatusBadRequest, errorResponse{Error: "bad json: " + err.Error()})
-	}
-	reply, err := s.raft.RequestVote(args)
-	if err != nil {
-		return c.JSON(http.StatusServiceUnavailable, errorResponse{Error: "Raft unavailable"})
-	}
-	return c.JSON(http.StatusOK, reply)
-}
-
-func (s *apiServer) handleAppendEntries(c echo.Context) error {
-	var args raft.AppendArgs
-	if err := decodeStrictJSON(c.Response(), c.Request(), raft.MaxAppendBytes, &args); err != nil {
-		return c.JSON(http.StatusBadRequest, errorResponse{Error: "bad json: " + err.Error()})
-	}
-	for _, entry := range args.Entries {
-		if err := validateRaftEntry(entry); err != nil {
-			return c.JSON(http.StatusBadRequest, errorResponse{Error: "invalid entry: " + err.Error()})
-		}
-	}
-	reply, err := s.raft.AppendEntries(args)
-	if err != nil {
-		return c.JSON(http.StatusServiceUnavailable, errorResponse{Error: "Raft unavailable"})
-	}
-	return c.JSON(http.StatusOK, reply)
+	return c.JSON(http.StatusOK, s.raft.Status())
 }
 
 // --- Key-value API ---
 
-// handleGet serves reads from the local store on both leader and read replicas.
+// handleGet serves reads from the local store on both leader and followers.
 func (s *apiServer) handleGet(c echo.Context) error {
-	if !s.raft.Ready() || s.kv.Closed() {
+	if !s.raft.Ready() || s.kv.Closed() || s.kv.Failure() != nil {
 		return c.JSON(http.StatusServiceUnavailable, errorResponse{Error: "node unavailable"})
 	}
 	key := c.QueryParam("key")
@@ -172,7 +116,7 @@ func (s *apiServer) handleGet(c echo.Context) error {
 }
 
 func (s *apiServer) handleList(c echo.Context) error {
-	if !s.raft.Ready() || s.kv.Closed() {
+	if !s.raft.Ready() || s.kv.Closed() || s.kv.Failure() != nil {
 		return c.JSON(http.StatusServiceUnavailable, errorResponse{Error: "node unavailable"})
 	}
 	items, err := s.kv.list()
@@ -183,7 +127,7 @@ func (s *apiServer) handleList(c echo.Context) error {
 	return c.JSON(http.StatusOK, items)
 }
 
-func (s *apiServer) handleMutation(op raft.OpType) echo.HandlerFunc {
+func (s *apiServer) handleMutation(op string) echo.HandlerFunc {
 	return func(c echo.Context) error {
 		var req mutationRequest
 		if err := decodeStrictJSON(c.Response(), c.Request(), MaxBodyBytes, &req); err != nil {
@@ -192,18 +136,18 @@ func (s *apiServer) handleMutation(op raft.OpType) echo.HandlerFunc {
 		if err := validateKey(req.Key); err != nil {
 			return c.JSON(http.StatusBadRequest, errorResponse{Error: err.Error()})
 		}
-		entry := raft.Entry{Op: op, Key: req.Key}
-		if op == raft.OpSet {
+		cmd := consensus.Command{Op: op, Key: req.Key}
+		if op == consensus.OpSet {
 			if req.Val == nil {
 				return c.JSON(http.StatusBadRequest, errorResponse{Error: "missing required field: val"})
 			}
 			if err := validateVal(*req.Val); err != nil {
 				return c.JSON(http.StatusBadRequest, errorResponse{Error: err.Error()})
 			}
-			entry.Val = *req.Val
+			cmd.Value = *req.Val
 		}
 
-		idx, err := s.raft.Submit(c.Request().Context(), entry)
+		idx, err := s.raft.Submit(c.Request().Context(), cmd)
 		if c.Request().Context().Err() != nil {
 			return c.NoContent(statusClientClosedRequest)
 		}
@@ -211,10 +155,10 @@ func (s *apiServer) handleMutation(op raft.OpType) echo.HandlerFunc {
 			return s.writeRaftError(c, err)
 		}
 
-		resp := mutationResponse{OK: true, Idx: idx, Key: entry.Key}
-		if op == raft.OpSet {
+		resp := mutationResponse{OK: true, Idx: idx, Key: cmd.Key}
+		if op == consensus.OpSet {
 			s.metrics.IncSet()
-			resp.Val = &entry.Val
+			resp.Val = &cmd.Value
 		} else {
 			s.metrics.IncDel()
 		}
@@ -222,11 +166,11 @@ func (s *apiServer) handleMutation(op raft.OpType) echo.HandlerFunc {
 	}
 }
 
-// --- Snapshot administration ---
+// --- Backup snapshot administration ---
 
 func (s *apiServer) handleSnapshot(c echo.Context) error {
-	if s.raft.Status().Role != raft.Leader {
-		return s.writeRaftError(c, raft.ErrNotLeader)
+	if !s.raft.IsLeader() {
+		return s.writeRaftError(c, consensus.ErrNotLeader)
 	}
 	if err := s.kv.Snapshot(); err != nil {
 		if errors.Is(err, ErrClosed) {
@@ -240,8 +184,8 @@ func (s *apiServer) handleSnapshot(c echo.Context) error {
 }
 
 func (s *apiServer) handleConfigSnapshot(c echo.Context) error {
-	if s.raft.Status().Role != raft.Leader {
-		return s.writeRaftError(c, raft.ErrNotLeader)
+	if !s.raft.IsLeader() {
+		return s.writeRaftError(c, consensus.ErrNotLeader)
 	}
 	var req snapshotConfigRequest
 	if err := decodeStrictJSON(c.Response(), c.Request(), maxSmallBodyBytes, &req); err != nil {
