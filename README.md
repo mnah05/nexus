@@ -1,8 +1,8 @@
 # Nexus KV
 
-A persistent, distributed key-value store built with Go and Raft consensus. It provides leader election, replicated writes, local reads, atomic snapshots, WAL durability, and an embedded web dashboard.
+A persistent, distributed key-value store built with Go, Raft consensus, durable `bbolt` (v1.5.1) storage, Labstack Echo HTTP routing, and an embedded web dashboard.
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for the package layout and request flow.
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the storage schema, durability model, backup/restore behavior, and request flow.
 
 ## Demo
 
@@ -29,7 +29,7 @@ go build -o nexus-server .
 mkdir -p data/node1 data/node2 data/node3
 ```
 
-Start each node in its own terminal:
+Start each node in its own terminal (passing `BASE` as the first argument):
 
 ```sh
 # Terminal 1
@@ -53,7 +53,7 @@ curl -s localhost:8003/raft/status
 # Write to the leader (e.g. if :8001 is leader)
 curl -X POST localhost:8001/set -H "Content-Type: application/json" -d '{"key":"name","val":"nexus"}'
 
-# Read from any node
+# Read from any node (local read from BASE.db; may be stale, not linearizable)
 curl "localhost:8002/get?key=name"
 ```
 
@@ -63,22 +63,19 @@ curl "localhost:8002/get?key=name"
 make run
 ```
 
-In another terminal, check `curl -s http://127.0.0.1:8080/raft/status`. Once `writable` is true, write and read a key.
+`make run` starts a one-voter Raft node on `127.0.0.1:8080` using base path `wal.log` (`wal.log.db`, `wal.log.raft`, and backup `wal.log.db.snap`). It elects itself, commits an initial `NOOP`, and routes all writes through Raft.
 
 ```sh
+curl -s http://127.0.0.1:8080/raft/status
 curl -s -X POST localhost:8080/set -H 'Content-Type: application/json' -d '{"key":"color","val":"blue"}'
 curl -s 'localhost:8080/get?key=color'
 ```
 
 The write returns `ok`, the log index `idx`, and the key and value. The read returns `{"key":"color","val":"blue"}`.
 
-### Run a one-voter node
-
-`make run` starts a one-voter Raft node on `:8080` using `wal.log`, `wal.log.raft`, and `wal.log.snap`. It listens on `127.0.0.1`, elects itself, commits an initial `NOOP`, and routes all writes through Raft.
-
 ### Deployment manifest
 
-You can validate a deployment manifest (a JSON array of node `host:port` addresses) with `nexus-admin`:
+Validate a deployment manifest (a JSON array of node `host:port` addresses) with `nexus-admin`:
 
 ```sh
 echo '["localhost:8001","localhost:8002","localhost:8003"]' > cluster.json
@@ -94,28 +91,97 @@ make docker-up
 make docker-down
 ```
 
+## Path Layout
+
+The server CLI argument `BASE` (default `wal.log`) is unchanged:
+
+| Path | Role |
+| :--- | :--- |
+| `BASE.db` | Authoritative `bbolt` database for applied KV data, metadata watermark, and history digest |
+| `BASE.raft` | Raft hard state and log (unchanged format) |
+| `BASE.db.snap` | Point-in-time atomic `bbolt` backup written via `Tx.WriteTo` (temp file + rename) |
+| `BASE` | Legacy CSV WAL (left untouched after migration) |
+| `BASE.snap` | Legacy JSON snapshot (left untouched after migration) |
+
+Startup preflight fails closed on incomplete pairs, orphan backups (`BASE.db.snap` without `BASE.db` and `BASE.raft`), non-regular files, and legacy data without `BASE.db` (requiring explicit offline migration). An empty standalone zero-byte `BASE` with no other files is permitted as a fresh-node exception. Once both `BASE.db` and `BASE.raft` exist, the new pair is authoritative and legacy `BASE` / `BASE.snap` files remain untouched.
+
+## Migration (Legacy to bbolt)
+
+1. **Stop the cluster cleanly** so all voters are offline and no writes are in flight.
+2. **Back up existing files** (`BASE`, `BASE.snap`, and `BASE.raft`) for every node.
+3. **Migrate each node offline** (`nexus-admin migrate BASE NODE_ID [PEERS]`):
+
+```sh
+go run ./cmd/nexus-admin migrate data/node1/wal.log localhost:8001 localhost:8002,localhost:8003
+```
+
+`internal.Migrate` validates the retained legacy CSV WAL and optional JSON snapshot against `BASE.raft` (including final-state comparison), preserves the exact applied watermark even when `commitIndex` is ahead, and calls `internal.InstallDatabase` to publish a verified `BASE.db` without overwriting an existing file. Legacy `BASE` and `BASE.snap` remain untouched. Migration cannot prove history that was already compacted into a legacy snapshot.
+4. **Restart the cluster** with the same `BASE`, `PORT`, `NODE_ID`, and `PEERS` arguments.
+
+## Export, Import, and Verification
+
+`export` is for **standalone term-zero legacies only** (it rejects `.raft`/`.raft.log` files and non-zero snapshot/entry terms). Use `import` and `verify` against an empty, caught-up writable leader (64 MB JSON file/response limit):
+
+```sh
+go run ./cmd/nexus-admin export SOURCE_WAL > dump.json
+go run ./cmd/nexus-admin import http://127.0.0.1:8001 dump.json
+go run ./cmd/nexus-admin verify http://127.0.0.1:8001 dump.json
+```
+
+## Backups, Config, and Restore
+
+- **Manual backup**: `POST /snapshot` on the leader writes a consistent online `bbolt` backup to `BASE.db.snap` via `Tx.WriteTo` (temp file, `fsync`, atomic rename, parent dir `fsync`).
+- **Automatic backup**: Each node starts with a 5 min default backup interval. `POST /config/snapshot` is **leader-only**, accepts `{"interval_secs": N}` (`0` disables automatic backups), and is **non-persistent** (resets to 5 min on restart).
+- **No compaction or `InstallSnapshot`**: Backups do not compact `BASE.db` or `BASE.raft`, and Raft does not send `InstallSnapshot` RPCs.
+- **Rollback vs recovery after elections**: Before restarting a node, restore only a **matching stopped-node** `BASE.db` + `BASE.raft` pair taken together. After cluster elections or new writes, rolling back a node to older files risks lost acknowledged writes, stale terms, or divergent history (rejected by startup digest validation).
+
+## Limits and Read Consistency
+
+- **Limits**: key `1 KB` (`1024` B), value `1 MB`, mutation body `8 MB`, control/vote JSON `64 KB`, Raft `AppendEntries` `8 MB`, `nexus-admin` JSON `64 MB`, `bbolt` lock timeout `1s`.
+- **Reads**: `GET /get` and `GET /list` are local `bbolt` MVCC reads with no leader check or read-index barrier—reads may be stale and are **not linearizable**.
+
 ## API
 
 | Method | Endpoint | Purpose |
 | :--- | :--- | :--- |
 | `GET` | `/` | Web dashboard |
-| `GET` | `/get?key=<k>` | Read a value |
-| `GET` | `/list` | List all values |
+| `GET` | `/get?key=<k>` | Local read from `BASE.db` (may be stale) |
+| `GET` | `/list` | Local listing of all values from `BASE.db` (may be stale) |
 | `POST` | `/set` | Replicated leader write |
 | `POST` | `/del` | Replicated leader delete |
-| `POST` | `/snapshot` | Persist state and compact the WAL |
-| `POST` | `/config/snapshot` | Set the automatic snapshot interval |
+| `POST` | `/snapshot` | Write atomic `BASE.db.snap` backup (leader only) |
+| `POST` | `/config/snapshot` | Set backup interval (`interval_secs`, `0` disables; leader only, non-persistent) |
 | `GET` | `/raft/status` | Raft state and leader |
 | `POST` | `/raft/request-vote` | Raft `RequestVote` RPC |
 | `POST` | `/raft/append-entries` | Raft `AppendEntries` RPC |
 | `GET` | `/healthz` | Health check |
 | `GET` | `/readyz` | Readiness check |
-| `GET` | `/metrics` | Operational metrics |
+| `GET` | `/metrics` | Operational metrics (includes `kv.applied_index`) |
 
-## Development
+## Development & Testing
 
-Run tests directly with:
+All `*_test.go` files live under `tests/` so production directories contain no test files or symlinks:
+
+| Test package | Production package | Contents |
+| :--- | :--- | :--- |
+| `tests/server` | `.` (`main`) | `main_test.go` + symlinks to `../../main.go`, `../../demo.go` |
+| `tests/admin` | `cmd/nexus-admin` (`main`) | `main_test.go` + symlink to `../../cmd/nexus-admin/main.go` |
+| `tests/storage` | `internal` | `*_test.go` + symlinks to `../../internal/*.go` |
+| `tests/raft` | `internal/raft` | `raft_test.go` + symlinks to `../../internal/raft/*.go` |
+
+Each `tests/*` directory uses relative symlinks to its corresponding production `.go` files (no copies) so Go tests retain access to unexported identifiers and `go test ./...` runs each suite once without duplicate execution.
 
 ```sh
+# List all tests and benchmarks
+go test -list . ./...
+
+# Run all tests with the race detector
 go test -v -race ./...
+
+# Run storage benchmarks
+go test -run=^$ -bench=. -benchmem ./tests/storage
+
+# Collect coverage filtered to tests/... to avoid double-counting production source
+go test -coverpkg=./tests/... -coverprofile=coverage.out ./tests/...
+go tool cover -func=coverage.out
 ```

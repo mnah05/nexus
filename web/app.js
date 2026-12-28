@@ -58,7 +58,7 @@
 
   // Stats
   const statKeys = document.getElementById('statKeys');
-  const statWalIdx = document.getElementById('statWalIdx');
+  const statAppliedIdx = document.getElementById('statAppliedIdx');
   const statSets = document.getElementById('statSets');
   const statGets = document.getElementById('statGets');
   const keyCountBadge = document.getElementById('keyCountBadge');
@@ -459,7 +459,7 @@
         livePill.classList.remove('offline');
 
         statKeys.textContent = m.kv?.keys_total != null ? m.kv?.keys_total : '0';
-        statWalIdx.textContent = m.kv?.next_wal_idx != null ? m.kv?.next_wal_idx : '1';
+        statAppliedIdx.textContent = m.kv?.applied_index != null ? m.kv.applied_index : '0';
         statSets.textContent = (m.operations_total?.set || 0) + (m.operations_total?.del || 0);
         statGets.textContent = (m.operations_total?.get || 0) + (m.operations_total?.list || 0);
         keyCountBadge.textContent = `${m.kv?.keys_total || 0} keys`;
@@ -688,13 +688,13 @@
 
   // Trigger Snapshot
   triggerSnapshotBtn.addEventListener('click', async () => {
-    logEvent('system', `Triggering atomic snapshot & compaction on ${targetBaseUrl}...`);
+    logEvent('system', `Triggering bbolt backup snapshot on ${targetBaseUrl}...`);
     try {
       const res = await fetch(`${targetBaseUrl}/snapshot`, { method: 'POST' });
       const data = await res.json();
       if (res.ok) {
-        logEvent('success', 'SNAPSHOT COMPLETED: In-memory state persisted, WAL truncated.');
-        notify('success', 'Snapshot complete', 'State persisted and the WAL was compacted.');
+        logEvent('success', 'SNAPSHOT COMPLETED: Consistent bbolt backup written.');
+        notify('success', 'Snapshot complete', 'Consistent bbolt backup written.');
         refreshAll();
       } else {
         logEvent('error', `Snapshot error: ${data.error}`);

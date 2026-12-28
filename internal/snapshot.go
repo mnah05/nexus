@@ -1,59 +1,72 @@
 package internal
 
 import (
-	"bytes"
-	"encoding/json"
-	"errors"
-	"io"
+	"fmt"
 	"os"
 	"path/filepath"
-	"unicode/utf8"
+
+	bolt "go.etcd.io/bbolt"
 )
 
-// Snapshot is the on-disk wire format: a full copy of the key-value map
-// along with the last applied WAL index.
-type Snapshot[V any] struct {
-	LastIdx  uint64       `json:"last_idx"`
-	LastTerm uint64       `json:"last_term"`
-	Entries  map[string]V `json:"entries"`
-}
-
-// SaveSnapshot atomically persists a snapshot via temp file + rename,
-// so a crash mid-write never leaves a partial snapshot behind.
-func SaveSnapshot[V any](path string, snap Snapshot[V]) error {
-	b, err := json.Marshal(snap)
-	if err != nil {
-		return err
-	}
-	f, err := replaceFile(path, func(f *os.File) error {
-		_, err := f.Write(b)
-		return err
+// saveDatabaseBackup writes a consistent online bbolt backup to path via
+// Tx.WriteTo into a same-directory 0600 temp file, releasing the read
+// transaction before fsync, atomic rename, and parent directory fsync.
+// It does not compact the live database.
+func saveDatabaseBackup(db *bolt.DB, path string) (lastIdx uint64, err error) {
+	err = writeFileAtomic(path, func(f *os.File) error {
+		return db.View(func(tx *bolt.Tx) error {
+			meta, err := readMeta(tx)
+			if err != nil {
+				return err
+			}
+			lastIdx = meta.lastIdx
+			_, err = tx.WriteTo(f)
+			return err
+		})
 	})
-	if f == nil {
-		return err
+	if err != nil {
+		return 0, err
 	}
-	return errors.Join(err, f.Close())
+	return lastIdx, nil
 }
 
-// After rename the caller owns the new descriptor even if directory sync
-// fails. A WAL must never resume appending to the replaced inode.
-func replaceFile(path string, write func(*os.File) error) (*os.File, error) {
-	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
+// writeFileAtomic creates a private 0600 temp file in the same directory as
+// path, writes content via write, fsyncs, closes, atomically renames over
+// path, and fsyncs the parent directory.
+func writeFileAtomic(path string, write func(*os.File) error) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, filepath.Base(path)+".tmp-*")
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if err = write(tmp); err == nil {
-		err = tmp.Sync()
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if err := tmp.Chmod(dbFileMode); err != nil {
+		_ = tmp.Close()
+		return err
 	}
-	if err == nil {
-		err = os.Rename(tmp.Name(), path)
+	if err := write(tmp); err != nil {
+		_ = tmp.Close()
+		return err
 	}
-	if err != nil {
-		tmp.Close()
-		os.Remove(tmp.Name())
-		return nil, err
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
 	}
-	return tmp, syncParent(path)
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return syncParent(path)
 }
 
 func syncParent(path string) error {
@@ -62,33 +75,8 @@ func syncParent(path string) error {
 		return err
 	}
 	defer dir.Close()
-	return dir.Sync()
-}
-
-// LoadSnapshot restores a Snapshot from path. If no snapshot file exists,
-// it returns an empty Snapshot with nil error, so recovery can fall back to the WAL.
-func LoadSnapshot[V any](path string) (Snapshot[V], error) {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return Snapshot[V]{Entries: make(map[string]V)}, nil
-		}
-		return Snapshot[V]{}, err
+	if err := dir.Sync(); err != nil {
+		return fmt.Errorf("sync parent dir: %w", err)
 	}
-	if !utf8.Valid(b) {
-		return Snapshot[V]{}, errors.New("snapshot: invalid UTF-8")
-	}
-	var s Snapshot[V]
-	dec := json.NewDecoder(bytes.NewReader(b))
-	if err := dec.Decode(&s); err != nil {
-		return Snapshot[V]{}, err
-	}
-	var extra any
-	if err := dec.Decode(&extra); err != io.EOF {
-		return Snapshot[V]{}, errors.New("snapshot: trailing data")
-	}
-	if s.Entries == nil {
-		return Snapshot[V]{}, errors.New("snapshot: missing entries")
-	}
-	return s, nil
+	return nil
 }

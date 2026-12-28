@@ -59,7 +59,7 @@
       <header class="page-head">
         <div class="head-left">
           <h1>Cluster Console</h1>
-          <p class="head-sub">Raft consensus &middot; monotonic WAL &middot; local reads</p>
+          <p class="head-sub">Raft consensus &middot; durable bbolt &middot; local reads</p>
         </div>
 
         <div class="head-actions">
@@ -149,13 +149,13 @@
               <span class="ribbon-sub">stored keys</span>
               <div class="ribbon-val-row">
                 <span class="ribbon-val font-mono" id="statKeys">0</span>
-                <span class="ribbon-delta">in-memory</span>
+                <span class="ribbon-delta">bbolt</span>
               </div>
             </div>
             <div class="ribbon-card">
-              <span class="ribbon-sub">wal next index</span>
+              <span class="ribbon-sub">applied index</span>
               <div class="ribbon-val-row">
-                <span class="ribbon-val font-mono" id="statWalIdx">1</span>
+                <span class="ribbon-val font-mono" id="statAppliedIdx">0</span>
                 <span class="ribbon-delta ok">monotonic</span>
               </div>
             </div>
@@ -239,7 +239,7 @@
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></svg>
                 Follower write
               </button>
-              <button class="pill-btn outline" id="triggerSnapshotBtn" title="Take immediate atomic snapshot &amp; truncate WAL">
+              <button class="pill-btn outline" id="triggerSnapshotBtn" title="Create a consistent bbolt backup snapshot">
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
                 Snapshot
               </button>
@@ -320,7 +320,7 @@
                 <div class="modern-form">
                   <div class="info-alert">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
-                    <span>Snapshots create an atomic copy of the in-memory state and truncate older WAL entries.</span>
+                    <span>Snapshots write a consistent bbolt backup file (.db.snap) without blocking reads.</span>
                   </div>
                   <div class="input-field">
                     <label for="snapshotIntervalInput">Automatic snapshot interval (seconds)</label>
@@ -351,7 +351,7 @@
         </section>
 
         <footer class="app-footer">
-          <span>NEXUS KV &middot; raft consensus engine &middot; monotonic wal</span>
+          <span>NEXUS KV &middot; raft consensus engine &middot; durable bbolt</span>
         </footer>
 
       </div>

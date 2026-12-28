@@ -76,7 +76,7 @@ cluster-stop: ## Gracefully stop only the local Nexus demo
 		if curl -fs --max-time 1 "http://127.0.0.1:$$p/admin/demo" >/dev/null; then exit 1; fi; \
 	done
 
-cluster-clean: cluster-stop ## Stop cluster and remove all temporary cluster WAL files
+cluster-clean: cluster-stop ## Stop cluster and remove all temporary cluster data files
 	@rm -rf /tmp/nexus_cluster
 	@echo "$(GREEN)Cleaned cluster data in /tmp/nexus_cluster.$(RESET)"
 
@@ -84,8 +84,8 @@ open-ui: ## Open the Web Dashboard in your default browser
 	@echo "$(GREEN)Opening http://localhost:8001 in browser...$(RESET)"
 	@open http://localhost:8001 || xdg-open http://localhost:8001 || echo "Open http://localhost:8001 in your browser"
 
-clean: cluster-clean ## Clean built binaries and local WAL files
-	@rm -f $(BIN) nexus-cluster nexus-server wal.log wal.log.raft wal.log.raft.log wal.log.raft.tmp-* *.log.snap *.snap.tmp
+clean: cluster-clean ## Clean built binaries and local data files
+	@rm -f $(BIN) nexus-cluster nexus-server wal.log wal.log.db wal.log.db.snap wal.log.db.snap.tmp-* wal.log.db.tmp-* wal.log.raft wal.log.raft.log wal.log.raft.tmp-* *.log.snap *.snap.tmp
 	@echo "$(GREEN)Clean complete.$(RESET)"
 
 docker-up: ## Start the 3-node cluster using Docker Compose

@@ -14,8 +14,9 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/go-chi/chi/v5"
-	"github.com/go-chi/chi/v5/middleware"
+	"github.com/labstack/echo/v4"
+	"github.com/labstack/echo/v4/middleware"
+	bolt "go.etcd.io/bbolt"
 
 	"mnah/nexus/internal/raft"
 	"mnah/nexus/web"
@@ -137,32 +138,22 @@ func validateKey(key string) error {
 
 // validateVal allows an explicit empty string and checks the byte limit.
 func validateVal(val string) error {
-
 	if len(val) > MaxValLength {
 		return fmt.Errorf("val exceeds maximum length of %d bytes", MaxValLength)
 	}
 	return nil
 }
 
-// SlogLoggingMiddleware logs requests using slog with execution duration and status code.
-func SlogLoggingMiddleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		start := time.Now()
-		rw := wrapStatusWriter(w)
-		next.ServeHTTP(rw, r)
-		duration := time.Since(start)
-
-		// Don't spam logs for high-frequency polling on healthz/metrics/raft
-		if r.URL.Path != "/healthz" && r.URL.Path != "/readyz" && r.URL.Path != "/metrics" && !strings.HasPrefix(r.URL.Path, "/raft/") {
-			slog.Info("http request",
-				"method", r.Method,
-				"path", routeLabel(r),
-				"status", rw.statusCode,
-				"duration_ms", duration.Milliseconds(),
-				"remote", r.RemoteAddr,
-			)
-		}
-	})
+// validateRaftEntry rejects only entries that exceed bbolt's key/value size limits.
+// All structural and semantic validation is left to Raft.
+func validateRaftEntry(e raft.Entry) error {
+	if len(e.Key) > bolt.MaxKeySize {
+		return fmt.Errorf("key exceeds bbolt maximum size of %d bytes", bolt.MaxKeySize)
+	}
+	if len(e.Val) > bolt.MaxValueSize {
+		return fmt.Errorf("val exceeds bbolt maximum size of %d bytes", bolt.MaxValueSize)
+	}
+	return nil
 }
 
 func dashboardOrigin(origin string) bool {
@@ -216,37 +207,77 @@ func writeRaftError(w http.ResponseWriter, raftNode *raft.Node, err error) {
 	writeError(w, http.StatusServiceUnavailable, "Raft unavailable")
 }
 
+func echoRouteLabel(c echo.Context) string {
+	if path := c.Path(); path != "" {
+		return path
+	}
+	return "unmatched"
+}
+
+func echoObserveMiddleware() echo.MiddlewareFunc {
+	return func(next echo.HandlerFunc) echo.HandlerFunc {
+		return func(c echo.Context) error {
+			start := time.Now()
+			err := next(c)
+			if err != nil {
+				c.Error(err)
+			}
+			status := c.Response().Status
+			if status == 0 {
+				status = http.StatusOK
+			}
+			route := echoRouteLabel(c)
+			GlobalMetrics.RecordRequest(route, status)
+
+			req := c.Request()
+			// Don't spam logs for high-frequency polling on healthz/metrics/raft
+			if req.URL.Path != "/healthz" && req.URL.Path != "/readyz" && req.URL.Path != "/metrics" && !strings.HasPrefix(req.URL.Path, "/raft/") {
+				slog.Info("http request",
+					"method", req.Method,
+					"path", route,
+					"status", status,
+					"duration_ms", time.Since(start).Milliseconds(),
+					"remote", req.RemoteAddr,
+				)
+			}
+			return nil
+		}
+	}
+}
+
 // NewRouter wires the HTTP API backed by the KV service and recovered Raft node.
 func NewRouter(kv *KV, raftNode *raft.Node) http.Handler {
 	if kv == nil || raftNode == nil || !raftNode.Ready() {
 		panic("NewRouter needs a recovered Raft node and KV")
 	}
-	r := chi.NewRouter()
+	e := echo.New()
+	e.HideBanner = true
+	e.HidePort = true
 
-	r.Use(CORSMiddleware)
-	r.Use(middleware.RequestID)
-	r.Use(middleware.Recoverer)
-	r.Use(MetricsMiddleware)
-	r.Use(SlogLoggingMiddleware)
+	// Run CORS before routing so OPTIONS preflights return 204 and disallowed origins return 403.
+	e.Pre(echo.WrapMiddleware(CORSMiddleware))
+	e.Use(middleware.RequestID())
+	e.Use(echoObserveMiddleware())
+	e.Use(middleware.Recover())
 
-	fileServer := http.FileServer(http.FS(web.Files))
-	r.Handle("/static/*", http.StripPrefix("/static/", fileServer))
-	r.Get("/", handleIndex)
-	r.Get("/healthz", handleHealthz(kv, raftNode))
-	r.Get("/readyz", handleReadyz(kv, raftNode))
-	r.Get("/metrics", handleMetrics(kv))
+	fileServer := echo.WrapHandler(http.StripPrefix("/static/", http.FileServer(http.FS(web.Files))))
+	e.Match([]string{http.MethodGet, http.MethodHead}, "/static/*", fileServer)
+	e.GET("/", echo.WrapHandler(http.HandlerFunc(handleIndex)))
+	e.GET("/healthz", echo.WrapHandler(handleHealthz(kv, raftNode)))
+	e.GET("/readyz", echo.WrapHandler(handleReadyz(kv, raftNode)))
+	e.GET("/metrics", echo.WrapHandler(handleMetrics(kv)))
 
-	r.Get("/raft/status", handleRaftStatus(raftNode))
-	r.Post("/raft/request-vote", handleRequestVote(raftNode))
-	r.Post("/raft/append-entries", handleAppendEntries(raftNode))
+	e.GET("/raft/status", echo.WrapHandler(handleRaftStatus(raftNode)))
+	e.POST("/raft/request-vote", echo.WrapHandler(handleRequestVote(raftNode)))
+	e.POST("/raft/append-entries", echo.WrapHandler(handleAppendEntries(raftNode)))
 
-	r.Get("/get", handleGet(kv, raftNode))
-	r.Get("/list", handleList(kv, raftNode))
-	r.Post("/snapshot", handleSnapshot(kv, raftNode))
-	r.Post("/config/snapshot", handleConfigSnapshot(kv, raftNode))
-	r.Post("/set", handleMutation(raftNode, raft.OpSet))
-	r.Post("/del", handleMutation(raftNode, raft.OpDel))
-	return r
+	e.GET("/get", echo.WrapHandler(handleGet(kv, raftNode)))
+	e.GET("/list", echo.WrapHandler(handleList(kv, raftNode)))
+	e.POST("/snapshot", echo.WrapHandler(handleSnapshot(kv, raftNode)))
+	e.POST("/config/snapshot", echo.WrapHandler(handleConfigSnapshot(kv, raftNode)))
+	e.POST("/set", echo.WrapHandler(handleMutation(raftNode, raft.OpSet)))
+	e.POST("/del", echo.WrapHandler(handleMutation(raftNode, raft.OpDel)))
+	return e
 }
 
 func handleIndex(w http.ResponseWriter, r *http.Request) {
@@ -288,7 +319,17 @@ func handleReadyz(kv *KV, raftNode *raft.Node) http.HandlerFunc {
 
 func handleMetrics(kv *KV) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, GlobalMetrics.Summary(kv))
+		summary, err := GlobalMetrics.summaryWithStats(kv)
+		if err != nil {
+			if errors.Is(err, ErrClosed) {
+				writeError(w, http.StatusServiceUnavailable, "node unavailable")
+				return
+			}
+			slog.Error("storage stats failed", "error", err)
+			writeError(w, http.StatusServiceUnavailable, "storage unavailable")
+			return
+		}
+		writeJSON(w, http.StatusOK, summary)
 	}
 }
 
@@ -334,6 +375,12 @@ func handleAppendEntries(raftNode *raft.Node) http.HandlerFunc {
 			writeError(w, http.StatusBadRequest, "bad json: "+err.Error())
 			return
 		}
+		for _, entry := range args.Entries {
+			if err := validateRaftEntry(entry); err != nil {
+				writeError(w, http.StatusBadRequest, "invalid entry: "+err.Error())
+				return
+			}
+		}
 		reply, err := raftNode.AppendEntries(args)
 		if err != nil {
 			writeError(w, http.StatusServiceUnavailable, "Raft unavailable")
@@ -355,8 +402,17 @@ func handleGet(kv *KV, raftNode *raft.Node) http.HandlerFunc {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		val, ok, err := kv.get(key)
+		if err != nil {
+			if errors.Is(err, ErrClosed) {
+				writeError(w, http.StatusServiceUnavailable, "node unavailable")
+				return
+			}
+			slog.Error("storage read failed", "op", "get", "error", err)
+			writeError(w, http.StatusServiceUnavailable, "storage unavailable")
+			return
+		}
 		GlobalMetrics.IncGet()
-		val, ok := kv.Get(key)
 		if !ok {
 			writeError(w, http.StatusNotFound, "key not found")
 			return
@@ -374,8 +430,18 @@ func handleList(kv *KV, raftNode *raft.Node) http.HandlerFunc {
 			writeError(w, http.StatusServiceUnavailable, "node unavailable")
 			return
 		}
+		items, err := kv.list()
+		if err != nil {
+			if errors.Is(err, ErrClosed) {
+				writeError(w, http.StatusServiceUnavailable, "node unavailable")
+				return
+			}
+			slog.Error("storage read failed", "op", "list", "error", err)
+			writeError(w, http.StatusServiceUnavailable, "storage unavailable")
+			return
+		}
 		GlobalMetrics.IncList()
-		writeJSON(w, http.StatusOK, kv.List())
+		writeJSON(w, http.StatusOK, items)
 	}
 }
 

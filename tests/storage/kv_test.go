@@ -12,13 +12,20 @@ import (
 
 func TestKVMonotonicIndicesAcrossSnapshots(t *testing.T) {
 	tmpDir := t.TempDir()
-	walPath := filepath.Join(tmpDir, "test.wal")
+	dbPath := filepath.Join(tmpDir, "test.db")
 
-	kv, err := NewKV(walPath)
+	kv, err := NewKV(dbPath)
 	if err != nil {
 		t.Fatalf("NewKV failed: %v", err)
 	}
 	defer kv.Close()
+
+	if kv.db == nil {
+		t.Fatal("expected non-nil bbolt db handle")
+	}
+	if kv.snapPath != dbPath+".snap" {
+		t.Fatalf("snapPath = %q, want %q", kv.snapPath, dbPath+".snap")
+	}
 
 	// Perform initial writes
 	idx1, err := testSet(kv, "k1", "v1")
@@ -31,7 +38,7 @@ func TestKVMonotonicIndicesAcrossSnapshots(t *testing.T) {
 		t.Fatalf("expected idx 2, got %d, err: %v", idx2, err)
 	}
 
-	// Trigger snapshot
+	// Trigger backup snapshot
 	if err := kv.Snapshot(); err != nil {
 		t.Fatalf("snapshot failed: %v", err)
 	}
@@ -58,23 +65,27 @@ func TestKVMonotonicIndicesAcrossSnapshots(t *testing.T) {
 
 func TestKVRecoveryPreservesMonotonicIndex(t *testing.T) {
 	tmpDir := t.TempDir()
-	walPath := filepath.Join(tmpDir, "recovery.wal")
+	dbPath := filepath.Join(tmpDir, "recovery.db")
 
 	// Phase 1: create and populate KV, snapshot, add more entries
-	kv1, err := NewKV(walPath)
+	kv1, err := NewKV(dbPath)
 	if err != nil {
 		t.Fatalf("NewKV failed: %v", err)
 	}
 
-	testSet(kv1, "user:1", "alice")
-	testSet(kv1, "user:2", "bob")
+	if _, err := testSet(kv1, "user:1", "alice"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := testSet(kv1, "user:2", "bob"); err != nil {
+		t.Fatal(err)
+	}
 	if err := kv1.Snapshot(); err != nil {
 		t.Fatalf("snapshot failed: %v", err)
 	}
 
 	idx3, err := testSet(kv1, "user:3", "charlie")
 	if err != nil || idx3 != 3 {
-		t.Fatalf("expected idx 3, got %d", idx3)
+		t.Fatalf("expected idx 3, got %d, err: %v", idx3, err)
 	}
 
 	if err := kv1.Close(); err != nil {
@@ -82,7 +93,7 @@ func TestKVRecoveryPreservesMonotonicIndex(t *testing.T) {
 	}
 
 	// Phase 2: recover from disk
-	kv2, err := NewKV(walPath)
+	kv2, err := NewKV(dbPath)
 	if err != nil {
 		t.Fatalf("recovery NewKV failed: %v", err)
 	}
@@ -102,15 +113,15 @@ func TestKVRecoveryPreservesMonotonicIndex(t *testing.T) {
 	// Verify next write continues monotonically
 	idx4, err := testSet(kv2, "user:4", "dave")
 	if err != nil || idx4 != 4 {
-		t.Fatalf("expected monotonic idx 4 on recovered store, got %d", idx4)
+		t.Fatalf("expected monotonic idx 4 on recovered store, got %d, err: %v", idx4, err)
 	}
 }
 
 func TestKVNonBlockingSnapshotConcurrentWrites(t *testing.T) {
 	tmpDir := t.TempDir()
-	walPath := filepath.Join(tmpDir, "concurrent.wal")
+	dbPath := filepath.Join(tmpDir, "concurrent.db")
 
-	kv, err := NewKV(walPath)
+	kv, err := NewKV(dbPath)
 	if err != nil {
 		t.Fatalf("NewKV failed: %v", err)
 	}
@@ -134,7 +145,6 @@ func TestKVNonBlockingSnapshotConcurrentWrites(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for i := 0; i < 3; i++ {
-
 			if err := kv.Snapshot(); err != nil {
 				errChan <- fmt.Errorf("snapshot error: %w", err)
 			}
@@ -173,7 +183,7 @@ func TestKVNonBlockingSnapshotConcurrentWrites(t *testing.T) {
 }
 
 func TestKVConcurrentSnapshotTimingAndClose(t *testing.T) {
-	kv, err := NewKV(filepath.Join(t.TempDir(), "timing.wal"))
+	kv, err := NewKV(filepath.Join(t.TempDir(), "timing.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -217,11 +227,15 @@ func TestKVConcurrentSnapshotTimingAndClose(t *testing.T) {
 
 func TestKVGracefulClose(t *testing.T) {
 	tmpDir := t.TempDir()
-	walPath := filepath.Join(tmpDir, "close.wal")
+	dbPath := filepath.Join(tmpDir, "close.db")
 
-	kv, err := NewKV(walPath)
+	kv, err := NewKV(dbPath)
 	if err != nil {
 		t.Fatalf("NewKV failed: %v", err)
+	}
+
+	if _, err := testSet(kv, "persisted", "yes"); err != nil {
+		t.Fatal(err)
 	}
 
 	// Set short timing to verify snapshooter loop stops without hanging
@@ -240,7 +254,7 @@ func TestKVGracefulClose(t *testing.T) {
 		t.Fatalf("second close failed: %v", err)
 	}
 
-	// Subsequent mutations must be rejected with ErrClosed
+	// Subsequent mutations and reads must be rejected with ErrClosed
 	_, err = testSet(kv, "foo", "bar")
 	if !errors.Is(err, ErrClosed) {
 		t.Fatalf("expected ErrClosed on Set after Close, got %v", err)
@@ -255,6 +269,26 @@ func TestKVGracefulClose(t *testing.T) {
 	if !errors.Is(err, ErrClosed) {
 		t.Fatalf("expected ErrClosed on Snapshot after Close, got %v", err)
 	}
+
+	if _, _, err := kv.get("persisted"); err == nil {
+		t.Fatal("expected error on get after Close")
+	}
+	if _, err := kv.list(); err == nil {
+		t.Fatal("expected error on list after Close")
+	}
+	if _, _, err := kv.stats(); err == nil {
+		t.Fatal("expected error on stats after Close")
+	}
+
+	// Auto backup created before shutdown must reopen cleanly.
+	backup, err := NewKV(kv.snapPath)
+	if err != nil {
+		t.Fatalf("reopen auto backup failed: %v", err)
+	}
+	defer backup.Close()
+	if v, ok := backup.Get("persisted"); !ok || v != "yes" {
+		t.Fatalf("auto backup lost value: (%q, %v)", v, ok)
+	}
 }
 
 // Supply a synthetic committed stream for storage-only tests.
@@ -262,6 +296,7 @@ func testSet(kv *KV, key, val string) (uint64, error) {
 	idx := kv.NextIdx()
 	return idx, kv.ApplyRaft("SET", idx, 1, key, val)
 }
+
 func testDel(kv *KV, key string) (uint64, error) {
 	idx := kv.NextIdx()
 	return idx, kv.ApplyRaft("DEL", idx, 1, key, "")

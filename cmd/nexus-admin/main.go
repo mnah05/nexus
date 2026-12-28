@@ -61,6 +61,16 @@ func run(args []string, out io.Writer) error {
 			return err
 		}
 		return json.NewEncoder(out).Encode(data)
+	case (len(args) == 3 || len(args) == 4) && args[0] == "migrate":
+		peers := ""
+		if len(args) == 4 {
+			peers = args[3]
+		}
+		membership, err := raft.ParseMembership(args[2], peers)
+		if err != nil {
+			return err
+		}
+		return internal.Migrate(args[1], membership)
 	case len(args) == 3 && (args[0] == "import" || args[0] == "verify"):
 		info, err := os.Stat(args[2])
 		if err != nil {
@@ -82,7 +92,7 @@ func run(args []string, out io.Writer) error {
 		}
 		return transfer(strings.TrimSuffix(args[1], "/"), data, args[0] == "import")
 	default:
-		return errors.New("usage: nexus-admin check DEPLOYMENT | export SOURCE_WAL | import URL JSON | verify URL JSON")
+		return errors.New("usage: nexus-admin check DEPLOYMENT | export SOURCE_WAL | migrate BASE NODE_ID [PEERS] | import URL JSON | verify URL JSON")
 	}
 }
 

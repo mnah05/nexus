@@ -1,12 +1,9 @@
 package internal
 
 import (
-	"net/http"
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"github.com/go-chi/chi/v5"
 )
 
 // Metrics collects runtime operational metrics for the Nexus KV service.
@@ -71,8 +68,8 @@ func (m *Metrics) IncList() { m.opLists.Add(1) }
 // IncSnapshot increments the snapshot operation counter.
 func (m *Metrics) IncSnapshot() { m.opSnapshots.Add(1) }
 
-// Summary returns a map of metric values for JSON serialization.
-func (m *Metrics) Summary(kv *KV) map[string]any {
+// summaryWithStats returns metrics including KV storage stats, or an error if stats cannot be read.
+func (m *Metrics) summaryWithStats(kv *KV) (map[string]any, error) {
 	m.mu.RLock()
 	endpointsCopy := make(map[string]uint64, len(m.endpointHits))
 	for k, v := range m.endpointHits {
@@ -100,51 +97,17 @@ func (m *Metrics) Summary(kv *KV) map[string]any {
 		},
 		"endpoints": endpointsCopy,
 	}
-
 	if kv != nil {
+		count, appliedIdx, err := kv.stats()
+		if err != nil {
+			return nil, err
+		}
 		summary["kv"] = map[string]any{
-			"keys_total":    kv.KeyCount(),
-			"next_wal_idx":  kv.NextIdx(),
+			"keys_total":    count,
+			"applied_index": appliedIdx,
 			"interval_secs": int(kv.Interval() / time.Second),
 			"is_closed":     kv.Closed(),
 		}
 	}
-
-	return summary
-}
-
-// MetricsMiddleware logs and records metrics for each HTTP request.
-func MetricsMiddleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		rw := wrapStatusWriter(w)
-		next.ServeHTTP(rw, r)
-		GlobalMetrics.RecordRequest(routeLabel(r), rw.statusCode)
-	})
-}
-
-func wrapStatusWriter(w http.ResponseWriter) *statusResponseWriter {
-	if rw, ok := w.(*statusResponseWriter); ok {
-		return rw
-	}
-	return &statusResponseWriter{ResponseWriter: w, statusCode: http.StatusOK}
-}
-
-type statusResponseWriter struct {
-	http.ResponseWriter
-	statusCode int
-}
-
-func (rw *statusResponseWriter) WriteHeader(code int) {
-	rw.statusCode = code
-	rw.ResponseWriter.WriteHeader(code)
-}
-
-// Bound metric cardinality and keep user-supplied paths out of logs and /metrics.
-func routeLabel(r *http.Request) string {
-	if ctx := chi.RouteContext(r.Context()); ctx != nil {
-		if pattern := ctx.RoutePattern(); pattern != "" {
-			return pattern
-		}
-	}
-	return "unmatched"
+	return summary, nil
 }

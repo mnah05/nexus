@@ -22,7 +22,7 @@ import (
 func main() {
 	initLogger(os.Getenv("LOG_FORMAT"))
 
-	walPath, port, membership, err := resolveConfig(os.Args[1:], os.Getenv)
+	basePath, port, membership, err := resolveConfig(os.Args[1:], os.Getenv)
 	if err != nil {
 		slog.Error("invalid configuration", "error", err)
 		os.Exit(1)
@@ -35,21 +35,21 @@ func main() {
 	}
 	addr := net.JoinHostPort(host, port)
 	if demo {
-		if !demoConfig(membership, port, walPath) {
+		if !demoConfig(membership, port, basePath) {
 			slog.Error("invalid local demo configuration")
 			os.Exit(1)
 		}
 	}
-	if err := checkFiles(walPath); err != nil {
+	if err := checkFiles(basePath); err != nil {
 		slog.Error("data preflight", "error", err)
 		os.Exit(1)
 	}
 
-	kv, raftNode := mustOpenServices(walPath, membership)
+	kv, raftNode := mustOpenServices(basePath, membership)
 	slog.Info("recovered Raft", "node", membership.ID, "peers", membership.Peers, "cluster_id", membership.ClusterID, "status", raftNode.Status())
 
 	// Admin controls are intentionally local-demo oriented. They let the UI
-	// stop a node to exercise elections and restart it without losing its WAL.
+	// stop a node to exercise elections and restart it without losing its state.
 	shutdownSignal := make(chan os.Signal, 1)
 	restartSignal := make(chan struct{}, 1)
 	server := newHTTPServer(addr, internal.NewRouter(kv, raftNode))
@@ -62,7 +62,7 @@ func main() {
 
 	serverErr := make(chan error, 1)
 	go func() {
-		slog.Info("nexus kv listening", "addr", addr, "wal", walPath)
+		slog.Info("nexus kv listening", "addr", addr, "base", basePath, "db", basePath+".db")
 		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			serverErr <- err
 		}
@@ -85,10 +85,10 @@ func initLogger(format string) {
 }
 
 func mustOpenServices(
-	walPath string,
+	basePath string,
 	membership raft.Membership,
 ) (*internal.KV, *raft.Node) {
-	kv, err := internal.NewKV(walPath)
+	kv, err := internal.NewKV(basePath + ".db")
 
 	if err != nil {
 		slog.Error("KV recovery failed", "error", err)
@@ -99,7 +99,7 @@ func mustOpenServices(
 		ID:        membership.ID,
 		ClusterID: membership.ClusterID,
 		Peers:     membership.Peers,
-		StatePath: walPath + ".raft",
+		StatePath: basePath + ".raft",
 	}
 
 	transport := raft.NewHTTPTransport(
@@ -174,7 +174,7 @@ func shutdownGracefully(server *http.Server, raftNode *raft.Node, kv *internal.K
 
 	raftNode.Close()
 
-	slog.Info("closing KV service and WAL...")
+	slog.Info("closing KV service...")
 	if err := kv.Close(); err != nil {
 		slog.Error("kv close error", "error", err)
 	} else {
@@ -235,39 +235,52 @@ func resolveConfig(args []string, env func(string) string) (string, string, raft
 	return path, port, m, nil
 }
 
-// A partially restored directory must never be mistaken for a fresh voter.
-func checkFiles(path string) error {
-	found := 0
-	emptyWALOnly := false
-	hasSnap := false
-	for _, suffix := range []string{"", ".raft", ".snap"} {
-		info, err := os.Lstat(path + suffix)
+// A partially restored directory must never be mistaken for a fresh voter,
+// and legacy CSV WAL / JSON snapshot data requires explicit offline migration.
+// Once both BASE.db and BASE.raft exist, they are authoritative and any legacy
+// BASE / BASE.snap files are left untouched.
+func checkFiles(base string) error {
+	info := make(map[string]os.FileInfo, 5)
+	for _, suffix := range []string{"", ".snap", ".db", ".raft", ".db.snap"} {
+		fi, err := os.Lstat(base + suffix)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
 		if err != nil {
 			return err
 		}
-		if !info.Mode().IsRegular() {
-			return fmt.Errorf("expected regular file %s", path+suffix)
+		if !fi.Mode().IsRegular() {
+			return fmt.Errorf("expected regular file %s", base+suffix)
 		}
-		if suffix == ".snap" {
-			hasSnap = true
-			if found == 0 {
-				return errors.New("orphan snapshot, restore complete files or migrate offline")
-			}
-		} else {
-			if suffix == "" && info.Size() == 0 {
-				emptyWALOnly = true
-			}
-			found++
-		}
+		info[suffix] = fi
 	}
-	if found == 1 && emptyWALOnly && !hasSnap {
+
+	_, hasLegacyWAL := info[""]
+	_, hasLegacySnap := info[".snap"]
+	_, hasDB := info[".db"]
+	_, hasRaft := info[".raft"]
+	_, hasDBSnap := info[".db.snap"]
+
+	if hasDB && hasRaft {
 		return nil
 	}
-	if found != 0 && found != 2 {
-		return errors.New("incomplete KV and Raft files, restore complete files or migrate offline")
+	if !hasDB && hasRaft && (hasLegacyWAL || hasLegacySnap) {
+		return errors.New("legacy data detected, run nexus-admin migrate offline")
+	}
+	if hasDB || hasRaft {
+		return errors.New("incomplete .db and .raft files, restore complete files")
+	}
+	if hasDBSnap {
+		return errors.New("orphan backup file, restore complete .db and .raft files")
+	}
+	if hasLegacySnap {
+		return errors.New("legacy data detected, run nexus-admin migrate offline")
+	}
+	if hasLegacyWAL {
+		if info[""].Size() == 0 {
+			return nil
+		}
+		return errors.New("legacy data detected, run nexus-admin migrate offline")
 	}
 	return nil
 }
