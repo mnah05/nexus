@@ -1,6 +1,7 @@
 package internal
 
 import (
+	"maps"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -71,10 +72,7 @@ func (m *Metrics) IncSnapshot() { m.opSnapshots.Add(1) }
 // summaryWithStats returns metrics including KV storage stats, or an error if stats cannot be read.
 func (m *Metrics) summaryWithStats(kv *KV) (map[string]any, error) {
 	m.mu.RLock()
-	endpointsCopy := make(map[string]uint64, len(m.endpointHits))
-	for k, v := range m.endpointHits {
-		endpointsCopy[k] = v
-	}
+	endpointsCopy := maps.Clone(m.endpointHits)
 	m.mu.RUnlock()
 
 	uptime := time.Since(m.startTime).Round(time.Second)

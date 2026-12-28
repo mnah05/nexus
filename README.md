@@ -158,6 +158,25 @@ go run ./cmd/nexus-admin verify http://127.0.0.1:8001 dump.json
 | `GET` | `/readyz` | Readiness check |
 | `GET` | `/metrics` | Operational metrics (includes `kv.applied_index`) |
 
+## Where things live
+
+| Area | File(s) |
+| :--- | :--- |
+| Server entrypoint & preflight | `main.go` |
+| Local demo `/admin/*` controls | `demo.go` |
+| Admin CLI (`check`, `migrate`, `export`, `import`, `verify`) | `cmd/nexus-admin/main.go` |
+| Routes & static asset wiring (Echo) | `internal/routes.go` |
+| HTTP handlers (KV, backups, Raft RPCs, health, metrics) | `internal/handlers.go` |
+| Middleware (logging, request ID, CORS) | `internal/middleware.go` |
+| Strict JSON decoding & UTF-8 / surrogate checks | `internal/json.go` |
+| KV service, reads, Raft apply, backup timer | `internal/kv.go` |
+| `bbolt` schema, metadata watermark, history digest | `internal/database.go` |
+| Atomic `bbolt` backup writer | `internal/snapshot.go` |
+| Metrics (`GlobalMetrics`) | `internal/metrics.go` |
+| Offline migration & legacy export | `internal/migration.go`, `internal/legacy.go` |
+| Raft consensus engine | `internal/raft/` (`node.go`, `election.go`, `replication.go`, `storage.go`, `transport.go`, `membership.go`, `types.go`) |
+| Embedded web dashboard | `web/embed.go`, `web/index.html`, `web/app.css`, `web/app.js` |
+
 ## Development & Testing
 
 All `*_test.go` files live under `tests/` so production directories contain no test files or symlinks:

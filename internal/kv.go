@@ -77,6 +77,8 @@ func (kv *KV) update(fn func(tx *bolt.Tx) error) error {
 	return err
 }
 
+// --- Reads ---
+
 func (kv *KV) readWatermark() (dbMeta, error) {
 	var meta dbMeta
 	err := kv.view(func(tx *bolt.Tx) error {
@@ -171,6 +173,47 @@ func (kv *KV) stats() (count int, index uint64, err error) {
 	return count, index, nil
 }
 
+// LastIdx returns the highest Raft index applied to the KV store.
+func (kv *KV) LastIdx() uint64 {
+	meta, err := kv.readWatermark()
+	if err != nil {
+		if !errors.Is(err, ErrClosed) {
+			slog.Error("kv: read last index failed", "error", err)
+		}
+		return 0
+	}
+	return meta.lastIdx
+}
+
+// LastTerm returns the Raft term of the last entry applied to the KV store.
+func (kv *KV) LastTerm() uint64 {
+	meta, err := kv.readWatermark()
+	if err != nil {
+		if !errors.Is(err, ErrClosed) {
+			slog.Error("kv: read last term failed", "error", err)
+		}
+		return 0
+	}
+	return meta.lastTerm
+}
+
+// KeyCount returns the current number of keys in the database.
+func (kv *KV) KeyCount() int {
+	count, _, err := kv.stats()
+	if err != nil {
+		slog.Error("kv: key count failed", "error", err)
+		return 0
+	}
+	return count
+}
+
+// NextIdx returns the index that the next mutation will receive.
+func (kv *KV) NextIdx() uint64 {
+	return kv.LastIdx() + 1
+}
+
+// --- Mutations and startup validation ---
+
 // ApplyRaft publishes one committed command in a single bbolt Update
 // transaction, validating operation and sequence and updating both data and
 // metadata atomically.
@@ -224,29 +267,34 @@ func (kv *KV) ApplyRaft(op string, idx, term uint64, key, val string) error {
 	})
 }
 
-// LastIdx returns the highest Raft index applied to the KV store.
-func (kv *KV) LastIdx() uint64 {
-	meta, err := kv.readWatermark()
-	if err != nil {
-		if !errors.Is(err, ErrClosed) {
-			slog.Error("kv: read last index failed", "error", err)
+// ValidateHistory runs before serving. It validates the applied Raft prefix,
+// verifies the incremental SHA-256 history digest stored in metadata, and
+// compares raft.StateAt(prefix[:lastIdx]) against the data bucket exactly.
+func (kv *KV) ValidateHistory(prefix []raft.Entry) error {
+	return kv.view(func(tx *bolt.Tx) error {
+		meta, err := readMeta(tx)
+		if err != nil {
+			return err
 		}
-		return 0
-	}
-	return meta.lastIdx
+		if meta.lastIdx > uint64(len(prefix)) {
+			return fmt.Errorf("kv: database index %d exceeds Raft prefix length %d", meta.lastIdx, len(prefix))
+		}
+		applied := prefix[:meta.lastIdx]
+		lastIdx, lastTerm, expectedHash, err := validateAndHashPrefix(applied)
+		if err != nil {
+			return err
+		}
+		if lastIdx != meta.lastIdx || lastTerm != meta.lastTerm {
+			return fmt.Errorf("kv: database watermark (%d,%d) conflicts with Raft (%d,%d)", meta.lastIdx, meta.lastTerm, lastIdx, lastTerm)
+		}
+		if expectedHash != meta.hash {
+			return fmt.Errorf("kv: database history digest conflicts with Raft at index %d", meta.lastIdx)
+		}
+		return compareStateExact(tx.Bucket(dataBucket), raft.StateAt(applied))
+	})
 }
 
-// LastTerm returns the Raft term of the last entry applied to the KV store.
-func (kv *KV) LastTerm() uint64 {
-	meta, err := kv.readWatermark()
-	if err != nil {
-		if !errors.Is(err, ErrClosed) {
-			slog.Error("kv: read last term failed", "error", err)
-		}
-		return 0
-	}
-	return meta.lastTerm
-}
+// --- Snapshots and lifecycle ---
 
 // Snapshot writes a consistent online backup of the bbolt database to snapPath.
 // Snapshots are serialized by snapMu.
@@ -290,7 +338,25 @@ func (kv *KV) SetTiming(d time.Duration) error {
 	kv.wg.Wait()
 
 	if d > 0 {
-		kv.startSnapshooterLocked()
+		stop := make(chan struct{})
+		kv.stop = stop
+		interval := kv.interval
+		kv.wg.Add(1)
+		go func() {
+			defer kv.wg.Done()
+			t := time.NewTicker(interval)
+			defer t.Stop()
+			for {
+				select {
+				case <-t.C:
+					if err := kv.Snapshot(); err != nil {
+						slog.Error("kv: snapshot failed", "error", err)
+					}
+				case <-stop:
+					return
+				}
+			}
+		}()
 	}
 	return nil
 }
@@ -305,21 +371,6 @@ func (kv *KV) Interval() time.Duration {
 // Closed reports whether the KV service has been closed.
 func (kv *KV) Closed() bool {
 	return kv.closed.Load()
-}
-
-// KeyCount returns the current number of keys in the database.
-func (kv *KV) KeyCount() int {
-	count, _, err := kv.stats()
-	if err != nil {
-		slog.Error("kv: key count failed", "error", err)
-		return 0
-	}
-	return count
-}
-
-// NextIdx returns the index that the next mutation will receive.
-func (kv *KV) NextIdx() uint64 {
-	return kv.LastIdx() + 1
 }
 
 // Close gracefully stops the snapshot worker, waits for any in-flight backup,
@@ -349,54 +400,4 @@ func (kv *KV) Close() error {
 	}
 	slog.Info("kv closed cleanly")
 	return nil
-}
-
-func (kv *KV) startSnapshooterLocked() {
-	kv.stop = make(chan struct{})
-	stop := kv.stop
-	interval := kv.interval
-	kv.wg.Add(1)
-
-	go func() {
-		defer kv.wg.Done()
-		t := time.NewTicker(interval)
-		defer t.Stop()
-		for {
-			select {
-			case <-t.C:
-				if err := kv.Snapshot(); err != nil {
-					slog.Error("kv: snapshot failed", "error", err)
-				}
-			case <-stop:
-				return
-			}
-		}
-	}()
-}
-
-// ValidateHistory runs before serving. It validates the applied Raft prefix,
-// verifies the incremental SHA-256 history digest stored in metadata, and
-// compares raft.StateAt(prefix[:lastIdx]) against the data bucket exactly.
-func (kv *KV) ValidateHistory(prefix []raft.Entry) error {
-	return kv.view(func(tx *bolt.Tx) error {
-		meta, err := readMeta(tx)
-		if err != nil {
-			return err
-		}
-		if meta.lastIdx > uint64(len(prefix)) {
-			return fmt.Errorf("kv: database index %d exceeds Raft prefix length %d", meta.lastIdx, len(prefix))
-		}
-		applied := prefix[:meta.lastIdx]
-		lastIdx, lastTerm, expectedHash, err := validateAndHashPrefix(applied)
-		if err != nil {
-			return err
-		}
-		if lastIdx != meta.lastIdx || lastTerm != meta.lastTerm {
-			return fmt.Errorf("kv: database watermark (%d,%d) conflicts with Raft (%d,%d)", meta.lastIdx, meta.lastTerm, lastIdx, lastTerm)
-		}
-		if expectedHash != meta.hash {
-			return fmt.Errorf("kv: database history digest conflicts with Raft at index %d", meta.lastIdx)
-		}
-		return compareStateExact(tx.Bucket(dataBucket), raft.StateAt(applied))
-	})
 }

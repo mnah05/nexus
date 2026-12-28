@@ -21,45 +21,62 @@ import (
 
 func main() {
 	initLogger(os.Getenv("LOG_FORMAT"))
-
-	basePath, port, membership, err := resolveConfig(os.Args[1:], os.Getenv)
-	if err != nil {
-		slog.Error("invalid configuration", "error", err)
+	if err := run(); err != nil {
+		slog.Error("nexus server failed", "error", err)
 		os.Exit(1)
 	}
+}
+
+func run() error {
+	basePath, port, membership, err := resolveConfig(os.Args[1:], os.Getenv)
+	if err != nil {
+		return fmt.Errorf("invalid configuration: %w", err)
+	}
+
 	demo := os.Getenv("NEXUS_DEMO") == "1"
-	// Use the advertised interface, keeping local deployments on loopback.
+	if demo && !demoConfig(membership, port, basePath) {
+		return errors.New("invalid local demo configuration")
+	}
+	if err := checkFiles(basePath); err != nil {
+		return fmt.Errorf("data preflight: %w", err)
+	}
+
+	kv, raftNode, err := openServices(basePath, membership)
+	if err != nil {
+		return err
+	}
+	slog.Info("recovered Raft",
+		"node", membership.ID,
+		"peers", membership.Peers,
+		"cluster_id", membership.ClusterID,
+		"status", raftNode.Status(),
+	)
+
+	// Admin controls are local-demo only so the UI can stop and restart nodes
+	// to exercise elections without losing state.
+	shutdownCh := make(chan os.Signal, 1)
+	restartCh := make(chan struct{}, 1)
+	signal.Notify(shutdownCh, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(shutdownCh)
+
+	handler := internal.NewRouter(kv, raftNode)
+	if demo {
+		handler = demoHandler(handler, membership, port, shutdownCh, restartCh)
+	}
+
 	host, _, _ := net.SplitHostPort(membership.ID)
 	if host == "localhost" {
 		host = "127.0.0.1"
 	}
 	addr := net.JoinHostPort(host, port)
-	if demo {
-		if !demoConfig(membership, port, basePath) {
-			slog.Error("invalid local demo configuration")
-			os.Exit(1)
-		}
+	server := &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
-	if err := checkFiles(basePath); err != nil {
-		slog.Error("data preflight", "error", err)
-		os.Exit(1)
-	}
-
-	kv, raftNode := mustOpenServices(basePath, membership)
-	slog.Info("recovered Raft", "node", membership.ID, "peers", membership.Peers, "cluster_id", membership.ClusterID, "status", raftNode.Status())
-
-	// Admin controls are intentionally local-demo oriented. They let the UI
-	// stop a node to exercise elections and restart it without losing its state.
-	shutdownSignal := make(chan os.Signal, 1)
-	restartSignal := make(chan struct{}, 1)
-	server := newHTTPServer(addr, internal.NewRouter(kv, raftNode))
-	if demo {
-		server.Handler = demoHandler(server.Handler, membership, port, shutdownSignal, restartSignal)
-	}
-
-	signal.Notify(shutdownSignal, os.Interrupt, syscall.SIGTERM)
-	defer signal.Stop(shutdownSignal)
-
 	serverErr := make(chan error, 1)
 	go func() {
 		slog.Info("nexus kv listening", "addr", addr, "base", basePath, "db", basePath+".db")
@@ -68,11 +85,25 @@ func main() {
 		}
 	}()
 
-	restart := waitForStop(serverErr, restartSignal, shutdownSignal, raftNode, kv)
+	var restart bool
+	select {
+	case err := <-serverErr:
+		raftNode.Close()
+		if closeErr := kv.Close(); closeErr != nil {
+			slog.Error("kv close error", "error", closeErr)
+		}
+		return fmt.Errorf("server error: %w", err)
+	case <-restartCh:
+		restart = true
+	case sig := <-shutdownCh:
+		slog.Info("shutdown signal received", "signal", sig.String())
+	}
+
 	shutdownGracefully(server, raftNode, kv)
 	if restart {
-		reexecSelf()
+		return reexecSelf()
 	}
+	return nil
 }
 
 func initLogger(format string) {
@@ -84,15 +115,10 @@ func initLogger(format string) {
 	slog.SetDefault(slog.New(handler))
 }
 
-func mustOpenServices(
-	basePath string,
-	membership raft.Membership,
-) (*internal.KV, *raft.Node) {
+func openServices(basePath string, membership raft.Membership) (*internal.KV, *raft.Node, error) {
 	kv, err := internal.NewKV(basePath + ".db")
-
 	if err != nil {
-		slog.Error("KV recovery failed", "error", err)
-		os.Exit(1)
+		return nil, nil, fmt.Errorf("KV recovery failed: %w", err)
 	}
 
 	cfg := raft.Config{
@@ -101,111 +127,67 @@ func mustOpenServices(
 		Peers:     membership.Peers,
 		StatePath: basePath + ".raft",
 	}
-
-	transport := raft.NewHTTPTransport(
-		raft.DefaultRequestTimeout,
-	)
-
+	transport := raft.NewHTTPTransport(raft.DefaultRequestTimeout)
 	raftNode, err := raft.OpenNode(cfg, kv, transport)
-
 	if err != nil {
-		kv.Close()
-
-		slog.Error("Raft recovery failed", "error", err)
-		os.Exit(1)
+		_ = kv.Close()
+		return nil, nil, fmt.Errorf("Raft recovery failed: %w", err)
 	}
 
-	if err := kv.SetTiming(
-		internal.DefaultSnapshotInterval,
-	); err != nil {
+	if err := kv.SetTiming(internal.DefaultSnapshotInterval); err != nil {
 		raftNode.Close()
-		kv.Close()
-
-		slog.Error("starting snapshots", "error", err)
-		os.Exit(1)
+		_ = kv.Close()
+		return nil, nil, fmt.Errorf("starting snapshots: %w", err)
 	}
 
 	raftNode.Start()
-
-	return kv, raftNode
-}
-
-func newHTTPServer(addr string, handler http.Handler) *http.Server {
-	return &http.Server{
-		Addr:              addr,
-		Handler:           handler,
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      30 * time.Second,
-		IdleTimeout:       60 * time.Second,
-	}
-}
-
-func waitForStop(serverErr <-chan error, restartSignal <-chan struct{}, shutdownSignal <-chan os.Signal, raftNode *raft.Node, kv *internal.KV) bool {
-	select {
-	case err := <-serverErr:
-		slog.Error("server error", "error", err)
-		raftNode.Close()
-		if err := kv.Close(); err != nil {
-			slog.Error("kv close error", "error", err)
-		}
-		os.Exit(1)
-		return false
-	case <-restartSignal:
-		return true
-	case sig := <-shutdownSignal:
-		slog.Info("shutdown signal received", "signal", sig.String())
-		return false
-	}
+	return kv, raftNode, nil
 }
 
 func shutdownGracefully(server *http.Server, raftNode *raft.Node, kv *internal.KV) {
 	raftNode.Drain()
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	slog.Info("shutting down HTTP server...")
-	if err := server.Shutdown(shutdownCtx); err != nil {
+	if err := server.Shutdown(ctx); err != nil {
 		slog.Error("server shutdown error", "error", err)
 		_ = server.Close()
-	} else {
-		slog.Info("HTTP server stopped cleanly")
 	}
-
 	raftNode.Close()
-
-	slog.Info("closing KV service...")
 	if err := kv.Close(); err != nil {
 		slog.Error("kv close error", "error", err)
-	} else {
-		slog.Info("KV service closed cleanly")
 	}
-
 	slog.Info("graceful shutdown complete")
 }
 
-func reexecSelf() {
+func reexecSelf() error {
 	executable, err := os.Executable()
-	if err == nil {
-		err = syscall.Exec(executable, os.Args, os.Environ())
+	if err != nil {
+		return fmt.Errorf("node restart failed: %w", err)
 	}
-	slog.Error("node restart failed", "error", err)
-	os.Exit(1)
+	if err := syscall.Exec(executable, os.Args, os.Environ()); err != nil {
+		return fmt.Errorf("node restart failed: %w", err)
+	}
+	return nil
 }
 
 func resolveConfig(args []string, env func(string) string) (string, string, raft.Membership, error) {
-	path, port, id, raw := "wal.log", env("PORT"), env("NODE_ID"), env("PEERS")
 	if len(args) > 3 {
 		return "", "", raft.Membership{}, errors.New("usage: nexus-server [wal [node-id [peers]]]")
 	}
+
+	basePath := "wal.log"
+	port := env("PORT")
+	nodeID := env("NODE_ID")
+	peers := env("PEERS")
 	if len(args) > 0 && args[0] != "" {
-		path = args[0]
+		basePath = args[0]
 	}
 	if len(args) > 1 {
-		id = args[1]
+		nodeID = args[1]
 	}
 	if len(args) > 2 {
-		raw = args[2]
+		peers = args[2]
 	}
 	if port == "" {
 		port = "8080"
@@ -213,16 +195,18 @@ func resolveConfig(args []string, env func(string) string) (string, string, raft
 	if _, err := raft.NewMembership("localhost:"+port, nil); err != nil {
 		return "", "", raft.Membership{}, fmt.Errorf("invalid PORT %q", port)
 	}
-	if id == "" && raw == "" {
-		id = "localhost:" + port
+	if nodeID == "" && peers == "" {
+		nodeID = "localhost:" + port
 	}
-	m, err := raft.ParseMembership(id, raw)
+
+	m, err := raft.ParseMembership(nodeID, peers)
 	if err != nil {
 		return "", "", raft.Membership{}, err
 	}
 	if _, idPort, err := net.SplitHostPort(m.ID); err != nil || idPort != port {
 		return "", "", raft.Membership{}, fmt.Errorf("NODE_ID port %q does not match PORT %q", idPort, port)
 	}
+
 	if manifest := env("NEXUS_MEMBERSHIP"); manifest != "" {
 		members, err := raft.LoadDeployment(manifest)
 		if err != nil {
@@ -232,15 +216,15 @@ func resolveConfig(args []string, env func(string) string) (string, string, raft
 			return "", "", raft.Membership{}, errors.New("local configuration differs from deployment")
 		}
 	}
-	return path, port, m, nil
+	return basePath, port, m, nil
 }
 
-// A partially restored directory must never be mistaken for a fresh voter,
-// and legacy CSV WAL / JSON snapshot data requires explicit offline migration.
+// checkFiles rejects partially restored directories and unmigrated legacy data.
 // Once both BASE.db and BASE.raft exist, they are authoritative and any legacy
 // BASE / BASE.snap files are left untouched.
 func checkFiles(base string) error {
-	info := make(map[string]os.FileInfo, 5)
+	exists := make(map[string]bool, 5)
+	var legacyWALSize int64
 	for _, suffix := range []string{"", ".snap", ".db", ".raft", ".db.snap"} {
 		fi, err := os.Lstat(base + suffix)
 		if errors.Is(err, os.ErrNotExist) {
@@ -252,35 +236,27 @@ func checkFiles(base string) error {
 		if !fi.Mode().IsRegular() {
 			return fmt.Errorf("expected regular file %s", base+suffix)
 		}
-		info[suffix] = fi
+		exists[suffix] = true
+		if suffix == "" {
+			legacyWALSize = fi.Size()
+		}
 	}
 
-	_, hasLegacyWAL := info[""]
-	_, hasLegacySnap := info[".snap"]
-	_, hasDB := info[".db"]
-	_, hasRaft := info[".raft"]
-	_, hasDBSnap := info[".db.snap"]
+	hasDB, hasRaft := exists[".db"], exists[".raft"]
+	hasLegacy := exists[""] || exists[".snap"]
 
-	if hasDB && hasRaft {
+	switch {
+	case hasDB && hasRaft:
+		return nil
+	case !hasDB && hasRaft && hasLegacy:
+		return errors.New("legacy data detected, run nexus-admin migrate offline")
+	case hasDB || hasRaft:
+		return errors.New("incomplete .db and .raft files, restore complete files")
+	case exists[".db.snap"]:
+		return errors.New("orphan backup file, restore complete .db and .raft files")
+	case exists[".snap"] || legacyWALSize > 0:
+		return errors.New("legacy data detected, run nexus-admin migrate offline")
+	default:
 		return nil
 	}
-	if !hasDB && hasRaft && (hasLegacyWAL || hasLegacySnap) {
-		return errors.New("legacy data detected, run nexus-admin migrate offline")
-	}
-	if hasDB || hasRaft {
-		return errors.New("incomplete .db and .raft files, restore complete files")
-	}
-	if hasDBSnap {
-		return errors.New("orphan backup file, restore complete .db and .raft files")
-	}
-	if hasLegacySnap {
-		return errors.New("legacy data detected, run nexus-admin migrate offline")
-	}
-	if hasLegacyWAL {
-		if info[""].Size() == 0 {
-			return nil
-		}
-		return errors.New("legacy data detected, run nexus-admin migrate offline")
-	}
-	return nil
 }

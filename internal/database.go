@@ -40,12 +40,7 @@ type dbMeta struct {
 	hash     [sha256.Size]byte
 }
 
-func defaultBoltOptions(readOnly bool) *bolt.Options {
-	return &bolt.Options{
-		Timeout:  dbLockTimeout,
-		ReadOnly: readOnly,
-	}
-}
+// --- Entry validation and history hashing ---
 
 func validEntry(op raft.OpType, idx, term uint64, key, val string) bool {
 	if idx == 0 || term == 0 {
@@ -104,6 +99,8 @@ func validateAndHashPrefix(applied []raft.Entry) (lastIdx, lastTerm uint64, hash
 	}
 	return lastIdx, lastTerm, hash, nil
 }
+
+// --- Metadata persistence ---
 
 func readMeta(tx *bolt.Tx) (dbMeta, error) {
 	data := tx.Bucket(dataBucket)
@@ -199,6 +196,8 @@ func writeMeta(tx *bolt.Tx, m dbMeta) error {
 	return metaB.Put(metaHistoryHashKey, m.hash[:])
 }
 
+// --- Database lifecycle (install, verify, open) ---
+
 // InstallDatabase creates a new, verified bbolt database at path populated from
 // the validated applied Raft prefix. It refuses to overwrite an existing file.
 // The database is written to a same-directory 0600 temp file, synced, closed,
@@ -214,78 +213,26 @@ func InstallDatabase(path string, applied []raft.Entry) error {
 	if err != nil {
 		return err
 	}
-	expectedState := raft.StateAt(applied)
+	meta := dbMeta{schema: dbSchemaVersion, lastIdx: lastIdx, lastTerm: lastTerm, hash: hash}
 
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, filepath.Base(path)+".tmp-*")
+	tmpPath, err := writeTempDatabase(path, applied, meta)
 	if err != nil {
 		return err
 	}
-	tmpPath := tmp.Name()
 	defer os.Remove(tmpPath)
 
-	if err := tmp.Chmod(dbFileMode); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-
-	db, err := bolt.Open(tmpPath, dbFileMode, defaultBoltOptions(false))
-	if err != nil {
-		return fmt.Errorf("kv: open temp database: %w", err)
-	}
-	err = db.Update(func(tx *bolt.Tx) error {
-		data, err := tx.CreateBucket(dataBucket)
-		if err != nil {
-			return err
-		}
-		if _, err := tx.CreateBucket(metaBucket); err != nil {
-			return err
-		}
-		for _, e := range applied {
-			switch e.Op {
-			case raft.OpSet:
-				if err := data.Put([]byte(e.Key), []byte(e.Val)); err != nil {
-					return err
-				}
-			case raft.OpDel:
-				if err := data.Delete([]byte(e.Key)); err != nil {
-					return err
-				}
-			case raft.OpNoop:
-			}
-		}
-		return writeMeta(tx, dbMeta{
-			schema:   dbSchemaVersion,
-			lastIdx:  lastIdx,
-			lastTerm: lastTerm,
-			hash:     hash,
-		})
-	})
-	if err != nil {
-		_ = db.Close()
-		return fmt.Errorf("kv: populate temp database: %w", err)
-	}
-	if err := db.Sync(); err != nil {
-		_ = db.Close()
-		return fmt.Errorf("kv: sync temp database: %w", err)
-	}
-	if err := db.Close(); err != nil {
-		return fmt.Errorf("kv: close temp database: %w", err)
-	}
-
-	verifyDB, err := bolt.Open(tmpPath, dbFileMode, defaultBoltOptions(true))
+	// Reopen read-only to verify persisted metadata and state before publishing.
+	verifyDB, err := bolt.Open(tmpPath, dbFileMode, &bolt.Options{Timeout: dbLockTimeout, ReadOnly: true})
 	if err != nil {
 		return fmt.Errorf("kv: reopen temp database for verify: %w", err)
 	}
+	expectedState := raft.StateAt(applied)
 	verifyErr := verifyDB.View(func(tx *bolt.Tx) error {
-		meta, err := readMeta(tx)
+		got, err := readMeta(tx)
 		if err != nil {
 			return err
 		}
-		if meta.lastIdx != lastIdx || meta.lastTerm != lastTerm || meta.hash != hash {
+		if got.lastIdx != meta.lastIdx || got.lastTerm != meta.lastTerm || got.hash != meta.hash {
 			return errors.New("kv: verified metadata mismatch")
 		}
 		return compareStateExact(tx.Bucket(dataBucket), expectedState)
@@ -301,6 +248,72 @@ func InstallDatabase(path string, applied []raft.Entry) error {
 		return fmt.Errorf("kv: publish database: %w", err)
 	}
 	return syncParent(path)
+}
+
+func writeTempDatabase(path string, applied []raft.Entry, meta dbMeta) (string, error) {
+	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return "", err
+	}
+	tmpPath := tmp.Name()
+	cleanup := func(err error) (string, error) {
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	if err := tmp.Chmod(dbFileMode); err != nil {
+		_ = tmp.Close()
+		return cleanup(err)
+	}
+	if err := tmp.Close(); err != nil {
+		return cleanup(err)
+	}
+
+	db, err := bolt.Open(tmpPath, dbFileMode, &bolt.Options{Timeout: dbLockTimeout})
+	if err != nil {
+		return cleanup(fmt.Errorf("kv: open temp database: %w", err))
+	}
+	err = db.Update(func(tx *bolt.Tx) error {
+		data, err := tx.CreateBucket(dataBucket)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.CreateBucket(metaBucket); err != nil {
+			return err
+		}
+		if err := applyEntries(data, applied); err != nil {
+			return err
+		}
+		return writeMeta(tx, meta)
+	})
+	if err != nil {
+		_ = db.Close()
+		return cleanup(fmt.Errorf("kv: populate temp database: %w", err))
+	}
+	if err := db.Sync(); err != nil {
+		_ = db.Close()
+		return cleanup(fmt.Errorf("kv: sync temp database: %w", err))
+	}
+	if err := db.Close(); err != nil {
+		return cleanup(fmt.Errorf("kv: close temp database: %w", err))
+	}
+	return tmpPath, nil
+}
+
+func applyEntries(data *bolt.Bucket, applied []raft.Entry) error {
+	for _, e := range applied {
+		switch e.Op {
+		case raft.OpSet:
+			if err := data.Put([]byte(e.Key), []byte(e.Val)); err != nil {
+				return err
+			}
+		case raft.OpDel:
+			if err := data.Delete([]byte(e.Key)); err != nil {
+				return err
+			}
+		case raft.OpNoop:
+		}
+	}
+	return nil
 }
 
 func compareStateExact(b *bolt.Bucket, expected map[string]string) error {
@@ -345,7 +358,7 @@ func openDatabase(path string) (*bolt.DB, dbMeta, error) {
 		return nil, dbMeta{}, errors.New("kv: database file is empty")
 	}
 
-	db, err := bolt.Open(path, dbFileMode, defaultBoltOptions(false))
+	db, err := bolt.Open(path, dbFileMode, &bolt.Options{Timeout: dbLockTimeout})
 	if err != nil {
 		return nil, dbMeta{}, fmt.Errorf("kv: open database: %w", err)
 	}

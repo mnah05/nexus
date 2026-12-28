@@ -8,9 +8,24 @@ Nexus is a distributed, persistent key-value store backed by Raft consensus, dur
 | :--- | :--- | :--- |
 | `main` | `nexus-server` entrypoint: config, fail-closed startup preflight, Echo HTTP server, graceful shutdown, and `NEXUS_DEMO=1` admin controls | `main.go`, `demo.go` |
 | `cmd/nexus-admin` | Offline & data-transfer CLI (`check`, `migrate`, `export`, `import`, `verify`) | `cmd/nexus-admin/main.go` |
-| `internal` | HTTP API (Labstack Echo), `bbolt`-backed `KV` service, atomic backup writer, metrics, and legacy migration/export helpers | `internal/*.go` |
-| `internal/raft` | Raft consensus engine (unchanged): elections, log replication, JSON hard-state persistence, membership, and HTTP/JSON RPC transport | `internal/raft/*.go` |
+| `internal` | HTTP API (Labstack Echo), `bbolt`-backed `KV` service, atomic backup writer, metrics, and legacy migration/export helpers | `routes.go`, `handlers.go`, `middleware.go`, `json.go`, `kv.go`, `database.go`, `snapshot.go`, `metrics.go`, `migration.go`, `legacy.go` |
+| `internal/raft` | Raft consensus engine (unchanged): elections, log replication, JSON hard-state persistence, membership, and HTTP/JSON RPC transport | `node.go`, `election.go`, `replication.go`, `storage.go`, `transport.go`, `membership.go`, `types.go` |
 | `web` | Embedded static assets (`index.html`, `app.css`, `app.js`) served at `/` and `/static/*` | `web/embed.go` |
+
+### Where things live
+
+| Concern | Location |
+| :--- | :--- |
+| Routes & static serving | `internal/routes.go` |
+| HTTP handlers | `internal/handlers.go` |
+| Middleware (request ID, logging, CORS) | `internal/middleware.go` |
+| Strict JSON decoding | `internal/json.go` |
+| KV service & Raft apply loop | `internal/kv.go` |
+| `bbolt` schema, watermark & digest | `internal/database.go` |
+| Atomic backup writer | `internal/snapshot.go` |
+| Operational metrics | `internal/metrics.go` |
+| Migration & legacy export | `internal/migration.go`, `internal/legacy.go` |
+| Raft consensus | `internal/raft/` (`node.go`, `election.go`, `replication.go`, `storage.go`, `transport.go`, `membership.go`, `types.go`) |
 
 ## Storage & Path Layout
 
@@ -34,7 +49,7 @@ Startup preflight (`checkFiles` in `main.go`) fails closed on incomplete pairs (
 
 - **Limits**: key `1 KB` (`1024` B), value `1 MB` (`1024*1024` B), HTTP mutation body `8 MB`, control/vote JSON `64 KB`, Raft `AppendEntries` `8 MB` (`MaxAppendBytes`), `nexus-admin` JSON `64 MB`.
 - **Write (`POST /set`, `POST /del`)**:
-  1. Echo handler (`internal/http.go`) decodes strict JSON and validates `key`/`val`.
+  1. Echo handler (`internal/handlers.go`) decodes strict JSON (`internal/json.go`) and validates `key`/`val`.
   2. `raft.Node.Submit` checks leadership, appends the entry to the Raft log, and persists `HardState` to `BASE.raft`.
   3. `AppendEntries` replicates entries to peers over `/raft/append-entries`. Followers append uncommitted entries to `BASE.raft` only; they are **not** written to `BASE.db` until committed.
   4. **Current-term commit rule & `NOOP`**: A leader directly commits only entries from its current term; upon election it appends a `NOOP` entry so prior-term entries can commit indirectly once replicated to a majority.
