@@ -2,19 +2,16 @@ package internal
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"syscall"
 	"unicode/utf8"
-
-	bolt "go.etcd.io/bbolt"
 )
 
-// readOffline reads a legacy standalone WAL/snapshot pair without mutating files.
-func readOffline(path string) (Snapshot[string], []legacyEntry, error) {
+// Read the source without opening a writer or starting snapshot workers.
+func readOffline(path string) (Snapshot[string], []WALEntry, error) {
 	var snap Snapshot[string]
 	f, err := os.Open(path)
 	if err != nil {
@@ -33,6 +30,9 @@ func readOffline(path string) (Snapshot[string], []legacyEntry, error) {
 	if err != nil {
 		return snap, nil, err
 	}
+	// Legacy csv.Writer emitted literal CRLF inside quoted values and LF
+	// between records. Protect only CRLF inside quoted fields from csv.Reader
+	// normalization so CRLF-terminated records and blank lines parse cleanly.
 	raw, err := io.ReadAll(f)
 	if err != nil {
 		return snap, nil, err
@@ -88,11 +88,12 @@ func protectQuotedCRLF(raw []byte) []byte {
 	return out
 }
 
-// ExportLegacy reconstructs standalone term-zero legacy state from path.
+// ExportLegacy reconstructs standalone state. Raft deployments must upgrade
+// the matching histories together, including committed but unapplied entries.
 func ExportLegacy(path string) (map[string]string, error) {
 	for _, suffix := range []string{".raft", ".raft.log"} {
 		if _, err := os.Lstat(path + suffix); !errors.Is(err, os.ErrNotExist) {
-			return nil, errors.New("found Raft files or inaccessible history, use export-raft")
+			return nil, errors.New("found Raft files or inaccessible history, use upgrade")
 		}
 	}
 	s, records, err := readOffline(path)
@@ -103,7 +104,7 @@ func ExportLegacy(path string) (map[string]string, error) {
 		return nil, errors.New("not a standalone snapshot")
 	}
 	for _, e := range records {
-		if e.Term != 0 || (e.Op != legacyOpSet && e.Op != legacyOpDel) || e.Key == "" || (e.Op == legacyOpDel && e.Val != "") {
+		if e.Term != 0 || (e.Op != OpSet && e.Op != OpDel) || e.Key == "" || (e.Op == OpDel && e.Val != "") {
 			return nil, fmt.Errorf("invalid standalone entry %d", e.Idx)
 		}
 		if e.Idx <= s.LastIdx {
@@ -112,7 +113,7 @@ func ExportLegacy(path string) (map[string]string, error) {
 		if e.Idx != s.LastIdx+1 {
 			return nil, fmt.Errorf("missing standalone entry %d", s.LastIdx+1)
 		}
-		if e.Op == legacyOpSet {
+		if e.Op == OpSet {
 			s.Entries[e.Key] = e.Val
 		} else {
 			delete(s.Entries, e.Key)
@@ -120,48 +121,6 @@ func ExportLegacy(path string) (map[string]string, error) {
 		s.LastIdx = e.Idx
 	}
 	return s.Entries, ValidateImport(s.Entries)
-}
-
-// ExportLegacyRaft validates a legacy custom-Raft hard-state file (base+".raft")
-// and returns the complete committed key-value state for offline migration into
-// a fresh HashiCorp Raft cluster. If base+".db" is present, its contents are not
-// modified and the committed log in base+".raft" remains authoritative.
-func ExportLegacyRaft(base string) (map[string]string, error) {
-	if base == "" {
-		return nil, errors.New("export: empty base path")
-	}
-	raftPath := base
-	if _, err := os.Lstat(base + ".raft"); err == nil {
-		raftPath = base + ".raft"
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("export: stat %s.raft: %w", base, err)
-	}
-
-	var state legacyHardState
-	if err := decodeStrictFileJSON(raftPath, &state); err != nil {
-		return nil, err
-	}
-	if state.CommitIndex > uint64(len(state.Log)) {
-		return nil, errors.New("export: invalid legacy raft commit index")
-	}
-	var prevTerm uint64
-	for i, e := range state.Log {
-		if !validLegacyEntry(e) || e.Idx != uint64(i+1) || e.Term < prevTerm || e.Term > state.CurrentTerm {
-			return nil, fmt.Errorf("export: invalid legacy raft log entry at %d", i+1)
-		}
-		if (e.Op == legacyOpSet || e.Op == legacyOpDel) && len(e.Key) > bolt.MaxKeySize {
-			return nil, fmt.Errorf("export: key length %d exceeds bbolt MaxKeySize at %d", len(e.Key), i+1)
-		}
-		if e.Op == legacyOpSet && len(e.Val) > bolt.MaxValueSize {
-			return nil, fmt.Errorf("export: value length %d exceeds bbolt MaxValueSize at %d", len(e.Val), i+1)
-		}
-		prevTerm = e.Term
-	}
-	data := legacyStateAt(state.Log[:state.CommitIndex])
-	if err := ValidateImport(data); err != nil {
-		return nil, err
-	}
-	return data, nil
 }
 
 // ValidateImport checks that all keys and values in data are valid UTF-8 and
@@ -180,54 +139,6 @@ func ValidateImport(data map[string]string) error {
 		if err := validateVal(v); err != nil {
 			return err
 		}
-	}
-	return nil
-}
-
-func openRegularFile(path string) (*os.File, os.FileInfo, error) {
-	pre, err := os.Lstat(path)
-	if err != nil {
-		return nil, nil, err
-	}
-	if !pre.Mode().IsRegular() {
-		return nil, nil, fmt.Errorf("migrate: %s is not a regular file", path)
-	}
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return nil, nil, err
-	}
-	opened, err := f.Stat()
-	if err != nil || !opened.Mode().IsRegular() || !os.SameFile(pre, opened) {
-		_ = f.Close()
-		return nil, nil, fmt.Errorf("migrate: %s changed while opening", path)
-	}
-	return f, opened, nil
-}
-
-func decodeStrictFileJSON(path string, dst any) error {
-	f, _, err := openRegularFile(path)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	raw, err := io.ReadAll(f)
-	if err != nil {
-		return err
-	}
-	if !utf8.Valid(raw) {
-		return fmt.Errorf("migrate: %s contains invalid UTF-8", path)
-	}
-	if HasLoneSurrogate(raw) {
-		return fmt.Errorf("migrate: %s contains lone UTF-16 surrogate escape", path)
-	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(dst); err != nil {
-		return fmt.Errorf("migrate: decode %s: %w", path, err)
-	}
-	var extra any
-	if err := dec.Decode(&extra); err != io.EOF {
-		return fmt.Errorf("migrate: %s contains trailing data", path)
 	}
 	return nil
 }

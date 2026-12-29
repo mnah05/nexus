@@ -24,8 +24,9 @@ RUN apk --no-cache add ca-certificates curl tzdata && \
 # Copy compiled binary from builder
 COPY --from=builder /build/nexus-server /app/nexus-server
 
-# Expose default HTTP and Raft TCP ports
-EXPOSE 8080 9080
+# Expose default port
+EXPOSE 8080
 
 # Default entrypoint
 ENTRYPOINT ["/app/nexus-server"]
+CMD ["/data/wal.log"]

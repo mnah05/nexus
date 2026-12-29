@@ -59,7 +59,7 @@
       <header class="page-head">
         <div class="head-left">
           <h1>Cluster Console</h1>
-          <p class="head-sub">Raft consensus &middot; durable bbolt &middot; local reads</p>
+          <p class="head-sub">Raft consensus &middot; monotonic WAL &middot; local reads</p>
         </div>
 
         <div class="head-actions">
@@ -130,18 +130,6 @@
                   <span class="label">HTTP latency</span>
                   <span class="value font-mono" id="ping">–</span>
                 </div>
-                <div class="metric-pair">
-                  <span class="label">last log / commit</span>
-                  <span class="value font-mono" id="logCommit">–</span>
-                </div>
-                <div class="metric-pair">
-                  <span class="label">raft / kv applied</span>
-                  <span class="value font-mono" id="appliedPair">–</span>
-                </div>
-                <div class="metric-pair">
-                  <span class="label">last snapshot</span>
-                  <span class="value font-mono" id="snapIdx">–</span>
-                </div>
               </div>
               <div class="mesh-footer">
                 <div class="node-actions">
@@ -161,14 +149,14 @@
               <span class="ribbon-sub">stored keys</span>
               <div class="ribbon-val-row">
                 <span class="ribbon-val font-mono" id="statKeys">0</span>
-                <span class="ribbon-delta">bbolt</span>
+                <span class="ribbon-delta">in-memory</span>
               </div>
             </div>
             <div class="ribbon-card">
-              <span class="ribbon-sub">kv applied cmd idx</span>
+              <span class="ribbon-sub">wal next index</span>
               <div class="ribbon-val-row">
-                <span class="ribbon-val font-mono" id="statAppliedIdx">0</span>
-                <span class="ribbon-delta ok" id="statRaftAppliedHint">raft: 0</span>
+                <span class="ribbon-val font-mono" id="statWalIdx">1</span>
+                <span class="ribbon-delta ok">monotonic</span>
               </div>
             </div>
             <div class="ribbon-card">
@@ -251,7 +239,7 @@
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></svg>
                 Follower write
               </button>
-              <button class="pill-btn outline" id="triggerSnapshotBtn" title="Create a consistent bbolt backup snapshot">
+              <button class="pill-btn outline" id="triggerSnapshotBtn" title="Take immediate atomic snapshot &amp; truncate WAL">
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
                 Snapshot
               </button>
@@ -332,7 +320,7 @@
                 <div class="modern-form">
                   <div class="info-alert">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
-                    <span>Snapshots write a consistent bbolt backup file (.db.snap) without blocking reads.</span>
+                    <span>Snapshots create an atomic copy of the in-memory state and truncate older WAL entries.</span>
                   </div>
                   <div class="input-field">
                     <label for="snapshotIntervalInput">Automatic snapshot interval (seconds)</label>
@@ -363,7 +351,7 @@
         </section>
 
         <footer class="app-footer">
-          <span>NEXUS KV &middot; raft consensus engine &middot; durable bbolt</span>
+          <span>NEXUS KV &middot; raft consensus engine &middot; monotonic wal</span>
         </footer>
 
       </div>

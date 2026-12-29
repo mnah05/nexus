@@ -1,1 +1,0 @@
-../../cmd/nexus-admin/main.go

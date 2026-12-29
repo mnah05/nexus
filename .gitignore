@@ -33,10 +33,6 @@ go.work.sum
 
 # nexus runtime data
 wal.log
-*.db
-*.db.snap
-*.db.snap.tmp-*
-*.db.tmp-*
 *.log.snap
 *.snap.tmp
 *.wal*

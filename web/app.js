@@ -58,7 +58,7 @@
 
   // Stats
   const statKeys = document.getElementById('statKeys');
-  const statAppliedIdx = document.getElementById('statAppliedIdx');
+  const statWalIdx = document.getElementById('statWalIdx');
   const statSets = document.getElementById('statSets');
   const statGets = document.getElementById('statGets');
   const keyCountBadge = document.getElementById('keyCountBadge');
@@ -383,9 +383,6 @@
       const termEl = document.getElementById(`term${port}`);
       const leaderEl = document.getElementById(`leader${port}`);
       const pingEl = document.getElementById(`ping${port}`);
-      const logCommitEl = document.getElementById(`logCommit${port}`);
-      const appliedPairEl = document.getElementById(`appliedPair${port}`);
-      const snapIdxEl = document.getElementById(`snapIdx${port}`);
 
       try {
         const res = await fetchWithTimeout(`${nodeUrl}/raft/status`, {}, 1500);
@@ -396,12 +393,10 @@
           const data = await res.json();
           const role = data.role || 'Follower';
           writable ||= data.writable;
-          const memberList = Array.isArray(data.members) && data.members.length > 0
-            ? data.members.map(m => `${m.id} (${m.http_addr})`).sort()
-            : [data.id, ...(data.peers || [])].sort();
-          card.querySelector('.name').textContent = data.id;
+          const voters = [data.id, ...(data.peers || [])].sort();
+          card.querySelector('.name').textContent = demo ? 'Demo voter' : data.id;
           subtitle.textContent = (demo ? 'Local demo controls · ' : '') +
-            'Quorum ' + (Math.floor(memberList.length / 2) + 1) + '/' + memberList.length + ' · ' + memberList.join(', ');
+            'Quorum ' + (Math.floor(voters.length / 2) + 1) + '/' + voters.length + ' · ' + voters.join(', ');
 
           card.className = `mesh-card ${role.toLowerCase()}`;
           if (port === detectActivePort()) {
@@ -414,22 +409,19 @@
 
           leaderEl.textContent = data.leader || 'None';
           pingEl.textContent = `${duration}ms`;
-          if (logCommitEl) logCommitEl.textContent = `${data.last_log_index ?? 0} / ${data.commit_index ?? 0}`;
-          if (appliedPairEl) appliedPairEl.textContent = `${data.raft_applied_index ?? 0} / ${data.kv_applied_index ?? 0}`;
-          if (snapIdxEl) snapIdxEl.textContent = `${data.last_snapshot_index ?? 0}`;
 
           // If role changed to Leader, notify
           if (role === 'Leader' && lastLeaderPort !== port) {
             if (lastLeaderPort !== null) {
-              logEvent('warn', `ELECTION: Node ${data.id} was elected NEW LEADER for Term ${data.term}!`);
+              logEvent('warn', `ELECTION: Node on :${port} was elected NEW LEADER for Term ${data.term}!`);
             }
             lastLeaderPort = port;
           }
         } else {
-          markNodeOffline(card, badge, termEl, leaderEl, pingEl, logCommitEl, appliedPairEl, snapIdxEl);
+          markNodeOffline(card, badge, termEl, leaderEl, pingEl);
         }
       } catch {
-        markNodeOffline(card, badge, termEl, leaderEl, pingEl, logCommitEl, appliedPairEl, snapIdxEl);
+        markNodeOffline(card, badge, termEl, leaderEl, pingEl);
       }
     }
 
@@ -444,7 +436,7 @@
     }
   }
 
-  function markNodeOffline(card, badge, termEl, leaderEl, pingEl, logCommitEl, appliedPairEl, snapIdxEl) {
+  function markNodeOffline(card, badge, termEl, leaderEl, pingEl) {
     card.className = 'mesh-card offline';
     if (card.dataset.port === detectActivePort()) {
       card.classList.add('targeted');
@@ -454,9 +446,6 @@
     termEl.textContent = '-';
     leaderEl.textContent = '-';
     pingEl.textContent = 'Timeout';
-    if (logCommitEl) logCommitEl.textContent = '-';
-    if (appliedPairEl) appliedPairEl.textContent = '-';
-    if (snapIdxEl) snapIdxEl.textContent = '-';
   }
 
   // Poll metrics from current target
@@ -470,10 +459,7 @@
         livePill.classList.remove('offline');
 
         statKeys.textContent = m.kv?.keys_total != null ? m.kv?.keys_total : '0';
-        statAppliedIdx.textContent = m.raft?.kv_applied_index != null ? m.raft.kv_applied_index : (m.kv?.applied_index ?? '0');
-        if (statRaftAppliedHint) {
-          statRaftAppliedHint.textContent = `raft: ${m.raft?.raft_applied_index ?? 0}`;
-        }
+        statWalIdx.textContent = m.kv?.next_wal_idx != null ? m.kv?.next_wal_idx : '1';
         statSets.textContent = (m.operations_total?.set || 0) + (m.operations_total?.del || 0);
         statGets.textContent = (m.operations_total?.get || 0) + (m.operations_total?.list || 0);
         keyCountBadge.textContent = `${m.kv?.keys_total || 0} keys`;
@@ -702,13 +688,13 @@
 
   // Trigger Snapshot
   triggerSnapshotBtn.addEventListener('click', async () => {
-    logEvent('system', `Triggering bbolt backup snapshot on ${targetBaseUrl}...`);
+    logEvent('system', `Triggering atomic snapshot & compaction on ${targetBaseUrl}...`);
     try {
       const res = await fetch(`${targetBaseUrl}/snapshot`, { method: 'POST' });
       const data = await res.json();
       if (res.ok) {
-        logEvent('success', 'SNAPSHOT COMPLETED: Consistent bbolt backup written.');
-        notify('success', 'Snapshot complete', 'Consistent bbolt backup written.');
+        logEvent('success', 'SNAPSHOT COMPLETED: In-memory state persisted, WAL truncated.');
+        notify('success', 'Snapshot complete', 'State persisted and the WAL was compacted.');
         refreshAll();
       } else {
         logEvent('error', `Snapshot error: ${data.error}`);

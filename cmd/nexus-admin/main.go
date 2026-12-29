@@ -1,6 +1,6 @@
-// Command nexus-admin performs preflight deployment checks, legacy standalone
-// and legacy Raft exports, and HTTP data import/verification against a
-// HashiCorp Raft Nexus cluster.
+// Command nexus-admin performs preflight deployment checks, offline legacy
+// upgrades, and HTTP data migrations. It does not run a live Raft node or
+// serve client traffic.
 package main
 
 import (
@@ -18,7 +18,7 @@ import (
 	"unicode/utf8"
 
 	"mnah/nexus/internal"
-	"mnah/nexus/internal/consensus"
+	"mnah/nexus/internal/raft"
 )
 
 const maxJSONBytes = 64 * 1024 * 1024
@@ -50,19 +50,13 @@ func main() {
 func run(args []string, out io.Writer) error {
 	switch {
 	case len(args) == 2 && args[0] == "check":
-		members, err := consensus.LoadDeployment(args[1])
+		members, err := raft.LoadDeployment(args[1])
 		if err != nil {
 			return err
 		}
 		return json.NewEncoder(out).Encode(members)
 	case len(args) == 2 && args[0] == "export":
 		data, err := internal.ExportLegacy(args[1])
-		if err != nil {
-			return err
-		}
-		return json.NewEncoder(out).Encode(data)
-	case len(args) == 2 && args[0] == "export-raft":
-		data, err := internal.ExportLegacyRaft(args[1])
 		if err != nil {
 			return err
 		}
@@ -88,7 +82,7 @@ func run(args []string, out io.Writer) error {
 		}
 		return transfer(strings.TrimSuffix(args[1], "/"), data, args[0] == "import")
 	default:
-		return errors.New("usage: nexus-admin check DEPLOYMENT | export SOURCE_WAL | export-raft SOURCE_BASE | import URL JSON | verify URL JSON")
+		return errors.New("usage: nexus-admin check DEPLOYMENT | export SOURCE_WAL | import URL JSON | verify URL JSON")
 	}
 }
 
@@ -111,15 +105,14 @@ func transfer(url string, want map[string]string, write bool) error {
 
 func importKeys(client *http.Client, url string, want map[string]string) error {
 	var st struct {
-		Writable         bool   `json:"writable"`
-		LastLogIndex     uint64 `json:"last_log_index"`
-		CommitIndex      uint64 `json:"commit_index"`
-		RaftAppliedIndex uint64 `json:"raft_applied_index"`
+		Writable bool
+		Last     uint64 `json:"last_index"`
+		Applied  uint64 `json:"applied_index"`
 	}
 	if err := callJSON(client, url, "/raft/status", nil, &st); err != nil {
 		return err
 	}
-	if !st.Writable || st.LastLogIndex != st.RaftAppliedIndex || st.CommitIndex != st.RaftAppliedIndex {
+	if !st.Writable || st.Last != st.Applied {
 		return errors.New("target must be a caught-up writable leader")
 	}
 	var current map[string]string
@@ -129,7 +122,6 @@ func importKeys(client *http.Client, url string, want map[string]string) error {
 	if current == nil || len(current) > 0 {
 		return errors.New("import requires an empty target")
 	}
-	lastIdx := st.RaftAppliedIndex
 	for i, key := range slices.Sorted(maps.Keys(want)) {
 		var reply struct {
 			OK  bool
@@ -139,10 +131,10 @@ func importKeys(client *http.Client, url string, want map[string]string) error {
 		if err != nil {
 			return fmt.Errorf("import stopped after %d acknowledged writes: %w", i, err)
 		}
-		if !reply.OK || reply.Idx <= lastIdx {
+		if !reply.OK || reply.Idx <= st.Applied {
 			return errors.New("invalid leader acknowledgement")
 		}
-		lastIdx = reply.Idx
+		st.Applied = reply.Idx
 	}
 	return nil
 }

@@ -1,6 +1,6 @@
-# Three-voter HashiCorp Raft cluster example.
-# Each node exposes HTTP on 8001-8003 and communicates over Raft TCP on 9001-9003.
-# Only node1 sets BOOTSTRAP=true; HashiCorp's HasExistingState prevents re-bootstrapping on restart.
+# Three-voter Raft cluster example.
+# For a one-voter deployment, run a single service with PORT=8080, NODE_ID=node1:8080, and empty PEERS.
+# For a five-voter deployment, add node4 (:8004) and node5 (:8005) and list all 4 other peers in each node's PEERS.
 services:
   node1:
     build:
@@ -11,14 +11,11 @@ services:
     ports:
       - "127.0.0.1:8001:8001"
     environment:
-      - NODE_ID=node1
-      - HTTP_ADDR=node1:8001
-      - RAFT_ADDR=node1:9001
-      - DATA_DIR=/data/node1
-      - BOOTSTRAP=true
-      - CLUSTER_MEMBERS=node1=node1:8001@node1:9001,node2=node2:8002@node2:9002,node3=node3:8003@node3:9003
+      - PORT=8001
+      - NODE_ID=node1:8001
+      - PEERS=node2:8002,node3:8003
     volumes:
-      - node1-data:/data/node1
+      - node1-data:/data
     networks:
       - nexus-net
     healthcheck:
@@ -36,14 +33,11 @@ services:
     ports:
       - "127.0.0.1:8002:8002"
     environment:
-      - NODE_ID=node2
-      - HTTP_ADDR=node2:8002
-      - RAFT_ADDR=node2:9002
-      - DATA_DIR=/data/node2
-      - BOOTSTRAP=false
-      - CLUSTER_MEMBERS=node1=node1:8001@node1:9001,node2=node2:8002@node2:9002,node3=node3:8003@node3:9003
+      - PORT=8002
+      - NODE_ID=node2:8002
+      - PEERS=node1:8001,node3:8003
     volumes:
-      - node2-data:/data/node2
+      - node2-data:/data
     networks:
       - nexus-net
     healthcheck:
@@ -61,14 +55,11 @@ services:
     ports:
       - "127.0.0.1:8003:8003"
     environment:
-      - NODE_ID=node3
-      - HTTP_ADDR=node3:8003
-      - RAFT_ADDR=node3:9003
-      - DATA_DIR=/data/node3
-      - BOOTSTRAP=false
-      - CLUSTER_MEMBERS=node1=node1:8001@node1:9001,node2=node2:8002@node2:9002,node3=node3:8003@node3:9003
+      - PORT=8003
+      - NODE_ID=node3:8003
+      - PEERS=node1:8001,node2:8002
     volumes:
-      - node3-data:/data/node3
+      - node3-data:/data
     networks:
       - nexus-net
     healthcheck:

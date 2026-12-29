@@ -1,4 +1,4 @@
-// Command nexus-server runs a Nexus key-value and HashiCorp Raft consensus node.
+// Command nexus-server runs a Nexus key-value and Raft consensus node.
 // It handles configuration, recovery, HTTP serving, and graceful shutdown,
 // delegating storage and consensus to internal packages.
 package main
@@ -12,102 +12,67 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"path/filepath"
-	"strconv"
-	"strings"
 	"syscall"
 	"time"
 
 	"mnah/nexus/internal"
-	"mnah/nexus/internal/consensus"
-)
-
-const (
-	kvDBFile = "kv.db"
+	"mnah/nexus/internal/raft"
 )
 
 func main() {
 	initLogger(os.Getenv("LOG_FORMAT"))
-	if err := run(); err != nil {
-		slog.Error("nexus server failed", "error", err)
+
+	walPath, port, membership, err := resolveConfig(os.Args[1:], os.Getenv)
+	if err != nil {
+		slog.Error("invalid configuration", "error", err)
 		os.Exit(1)
 	}
-}
-
-func run() error {
-	cfg, err := resolveConfig(os.Args[1:], os.Getenv)
-	if err != nil {
-		return fmt.Errorf("invalid configuration: %w", err)
-	}
-
 	demo := os.Getenv("NEXUS_DEMO") == "1"
-	if demo && !demoConfig(cfg) {
-		return errors.New("invalid local demo configuration")
+	// Use the advertised interface, keeping local deployments on loopback.
+	host, _, _ := net.SplitHostPort(membership.ID)
+	if host == "localhost" {
+		host = "127.0.0.1"
 	}
-	if err := checkDataDir(cfg.DataDir); err != nil {
-		return fmt.Errorf("data preflight: %w", err)
-	}
-
-	kv, raftNode, err := openServices(cfg)
-	if err != nil {
-		return err
-	}
-	slog.Info("initialized HashiCorp Raft",
-		"node", cfg.NodeID,
-		"http_addr", cfg.HTTPAddr,
-		"raft_addr", cfg.RaftAddr,
-		"data_dir", cfg.DataDir,
-		"bootstrap", cfg.Bootstrap,
-		"status", raftNode.Status(),
-	)
-
-	// Admin controls are local-demo only so the UI can stop and restart nodes
-	// to exercise elections without losing state.
-	shutdownCh := make(chan os.Signal, 1)
-	restartCh := make(chan struct{}, 1)
-	signal.Notify(shutdownCh, os.Interrupt, syscall.SIGTERM)
-	defer signal.Stop(shutdownCh)
-
-	handler := internal.NewRouter(kv, raftNode)
+	addr := net.JoinHostPort(host, port)
 	if demo {
-		handler = demoHandler(handler, cfg, shutdownCh, restartCh)
+		if !demoConfig(membership, port, walPath) {
+			slog.Error("invalid local demo configuration")
+			os.Exit(1)
+		}
+	}
+	if err := checkFiles(walPath); err != nil {
+		slog.Error("data preflight", "error", err)
+		os.Exit(1)
 	}
 
-	server := &http.Server{
-		Addr:              cfg.HTTPAddr,
-		Handler:           handler,
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      30 * time.Second,
-		IdleTimeout:       60 * time.Second,
+	kv, raftNode := mustOpenServices(walPath, membership)
+	slog.Info("recovered Raft", "node", membership.ID, "peers", membership.Peers, "cluster_id", membership.ClusterID, "status", raftNode.Status())
+
+	// Admin controls are intentionally local-demo oriented. They let the UI
+	// stop a node to exercise elections and restart it without losing its WAL.
+	shutdownSignal := make(chan os.Signal, 1)
+	restartSignal := make(chan struct{}, 1)
+	server := newHTTPServer(addr, internal.NewRouter(kv, raftNode))
+	if demo {
+		server.Handler = demoHandler(server.Handler, membership, port, shutdownSignal, restartSignal)
 	}
+
+	signal.Notify(shutdownSignal, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(shutdownSignal)
+
 	serverErr := make(chan error, 1)
 	go func() {
-		slog.Info("nexus kv listening", "addr", cfg.HTTPAddr, "raft_addr", cfg.RaftAddr, "data_dir", cfg.DataDir)
+		slog.Info("nexus kv listening", "addr", addr, "wal", walPath)
 		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			serverErr <- err
 		}
 	}()
 
-	var restart bool
-	select {
-	case err := <-serverErr:
-		_ = raftNode.Close()
-		if closeErr := kv.Close(); closeErr != nil {
-			slog.Error("kv close error", "error", closeErr)
-		}
-		return fmt.Errorf("server error: %w", err)
-	case <-restartCh:
-		restart = true
-	case sig := <-shutdownCh:
-		slog.Info("shutdown signal received", "signal", sig.String())
-	}
-
+	restart := waitForStop(serverErr, restartSignal, shutdownSignal, raftNode, kv)
 	shutdownGracefully(server, raftNode, kv)
 	if restart {
-		return reexecSelf()
+		reexecSelf()
 	}
-	return nil
 }
 
 func initLogger(format string) {
@@ -119,194 +84,190 @@ func initLogger(format string) {
 	slog.SetDefault(slog.New(handler))
 }
 
-func openServices(cfg consensus.Config) (*internal.KV, *consensus.Node, error) {
-	if err := os.MkdirAll(cfg.DataDir, 0755); err != nil {
-		return nil, nil, fmt.Errorf("create data dir: %w", err)
-	}
+func mustOpenServices(
+	walPath string,
+	membership raft.Membership,
+) (*internal.KV, *raft.Node) {
+	kv, err := internal.NewKV(walPath)
 
-	// Rebuild local KV state cleanly from Raft snapshots and committed log replay.
-	kvPath := filepath.Join(cfg.DataDir, kvDBFile)
-	kv, err := internal.NewKVForRecovery(kvPath)
 	if err != nil {
-		return nil, nil, fmt.Errorf("KV recovery init failed: %w", err)
+		slog.Error("KV recovery failed", "error", err)
+		os.Exit(1)
 	}
 
-	raftNode, err := consensus.OpenNode(cfg, kv)
+	cfg := raft.Config{
+		ID:        membership.ID,
+		ClusterID: membership.ClusterID,
+		Peers:     membership.Peers,
+		StatePath: walPath + ".raft",
+	}
+
+	transport := raft.NewHTTPTransport(
+		raft.DefaultRequestTimeout,
+	)
+
+	raftNode, err := raft.OpenNode(cfg, kv, transport)
+
 	if err != nil {
-		_ = kv.Close()
-		return nil, nil, fmt.Errorf("Raft initialization failed: %w", err)
+		kv.Close()
+
+		slog.Error("Raft recovery failed", "error", err)
+		os.Exit(1)
 	}
 
-	if err := kv.SetTiming(internal.DefaultSnapshotInterval); err != nil {
-		_ = raftNode.Close()
-		_ = kv.Close()
-		return nil, nil, fmt.Errorf("starting backup snapshots: %w", err)
+	if err := kv.SetTiming(
+		internal.DefaultSnapshotInterval,
+	); err != nil {
+		raftNode.Close()
+		kv.Close()
+
+		slog.Error("starting snapshots", "error", err)
+		os.Exit(1)
 	}
 
-	return kv, raftNode, nil
+	raftNode.Start()
+
+	return kv, raftNode
 }
 
-func shutdownGracefully(server *http.Server, raftNode *consensus.Node, kv *internal.KV) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+func newHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+}
+
+func waitForStop(serverErr <-chan error, restartSignal <-chan struct{}, shutdownSignal <-chan os.Signal, raftNode *raft.Node, kv *internal.KV) bool {
+	select {
+	case err := <-serverErr:
+		slog.Error("server error", "error", err)
+		raftNode.Close()
+		if err := kv.Close(); err != nil {
+			slog.Error("kv close error", "error", err)
+		}
+		os.Exit(1)
+		return false
+	case <-restartSignal:
+		return true
+	case sig := <-shutdownSignal:
+		slog.Info("shutdown signal received", "signal", sig.String())
+		return false
+	}
+}
+
+func shutdownGracefully(server *http.Server, raftNode *raft.Node, kv *internal.KV) {
+	raftNode.Drain()
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	if err := server.Shutdown(ctx); err != nil {
+	slog.Info("shutting down HTTP server...")
+	if err := server.Shutdown(shutdownCtx); err != nil {
 		slog.Error("server shutdown error", "error", err)
 		_ = server.Close()
+	} else {
+		slog.Info("HTTP server stopped cleanly")
 	}
-	if err := raftNode.Close(); err != nil {
-		slog.Error("raft close error", "error", err)
-	}
+
+	raftNode.Close()
+
+	slog.Info("closing KV service and WAL...")
 	if err := kv.Close(); err != nil {
 		slog.Error("kv close error", "error", err)
+	} else {
+		slog.Info("KV service closed cleanly")
 	}
+
 	slog.Info("graceful shutdown complete")
 }
 
-func reexecSelf() error {
+func reexecSelf() {
 	executable, err := os.Executable()
-	if err != nil {
-		return fmt.Errorf("node restart failed: %w", err)
+	if err == nil {
+		err = syscall.Exec(executable, os.Args, os.Environ())
 	}
-	if err := syscall.Exec(executable, os.Args, os.Environ()); err != nil {
-		return fmt.Errorf("node restart failed: %w", err)
-	}
-	return nil
+	slog.Error("node restart failed", "error", err)
+	os.Exit(1)
 }
 
-func resolveConfig(args []string, env func(string) string) (consensus.Config, error) {
+func resolveConfig(args []string, env func(string) string) (string, string, raft.Membership, error) {
+	path, port, id, raw := "wal.log", env("PORT"), env("NODE_ID"), env("PEERS")
+	if len(args) > 3 {
+		return "", "", raft.Membership{}, errors.New("usage: nexus-server [wal [node-id [peers]]]")
+	}
+	if len(args) > 0 && args[0] != "" {
+		path = args[0]
+	}
 	if len(args) > 1 {
-		return consensus.Config{}, errors.New("usage: nexus-server [data-dir]")
+		id = args[1]
 	}
-
-	nodeID := strings.TrimSpace(env("NODE_ID"))
-	if nodeID == "" {
-		nodeID = "node1"
+	if len(args) > 2 {
+		raw = args[2]
 	}
-
-	httpAddr := strings.TrimSpace(env("HTTP_ADDR"))
-	if httpAddr == "" {
-		port := strings.TrimSpace(env("PORT"))
-		if port == "" {
-			port = "8080"
-		}
-		httpAddr = net.JoinHostPort("127.0.0.1", port)
+	if port == "" {
+		port = "8080"
 	}
-	if err := consensus.ValidateAddr(httpAddr); err != nil {
-		return consensus.Config{}, fmt.Errorf("invalid HTTP_ADDR %q: %w", httpAddr, err)
+	if _, err := raft.NewMembership("localhost:"+port, nil); err != nil {
+		return "", "", raft.Membership{}, fmt.Errorf("invalid PORT %q", port)
 	}
-
-	raftAddr := strings.TrimSpace(env("RAFT_ADDR"))
-	if raftAddr == "" {
-		host, portStr, _ := net.SplitHostPort(httpAddr)
-		portNum, _ := strconv.Atoi(portStr)
-		raftPort := portNum + 1000
-		if raftPort > 65535 {
-			raftPort = 9080
-		}
-		raftAddr = net.JoinHostPort(host, strconv.Itoa(raftPort))
+	if id == "" && raw == "" {
+		id = "localhost:" + port
 	}
-	if err := consensus.ValidateAddr(raftAddr); err != nil {
-		return consensus.Config{}, fmt.Errorf("invalid RAFT_ADDR %q: %w", raftAddr, err)
+	m, err := raft.ParseMembership(id, raw)
+	if err != nil {
+		return "", "", raft.Membership{}, err
 	}
-
-	advertiseAddr := strings.TrimSpace(env("ADVERTISE_ADDR"))
-	if advertiseAddr == "" {
-		advertiseAddr = raftAddr
+	if _, idPort, err := net.SplitHostPort(m.ID); err != nil || idPort != port {
+		return "", "", raft.Membership{}, fmt.Errorf("NODE_ID port %q does not match PORT %q", idPort, port)
 	}
-	if err := consensus.ValidateAddr(advertiseAddr); err != nil {
-		return consensus.Config{}, fmt.Errorf("invalid ADVERTISE_ADDR %q: %w", advertiseAddr, err)
-	}
-
-	dataDir := strings.TrimSpace(env("DATA_DIR"))
-	if len(args) == 1 && strings.TrimSpace(args[0]) != "" {
-		dataDir = strings.TrimSpace(args[0])
-	}
-	if dataDir == "" {
-		dataDir = filepath.Join("data", nodeID)
-	}
-
-	bootstrap := false
-	switch strings.ToLower(strings.TrimSpace(env("BOOTSTRAP"))) {
-	case "true", "1", "yes":
-		bootstrap = true
-	case "", "false", "0", "no":
-	default:
-		return consensus.Config{}, fmt.Errorf("invalid BOOTSTRAP value %q", env("BOOTSTRAP"))
-	}
-
-	var members []consensus.Member
-	var err error
-	if manifest := strings.TrimSpace(env("NEXUS_MEMBERSHIP")); manifest != "" {
-		members, err = consensus.LoadDeployment(manifest)
+	if manifest := env("NEXUS_MEMBERSHIP"); manifest != "" {
+		members, err := raft.LoadDeployment(manifest)
 		if err != nil {
-			return consensus.Config{}, err
+			return "", "", raft.Membership{}, err
 		}
-	} else if raw := strings.TrimSpace(env("CLUSTER_MEMBERS")); raw != "" {
-		members, err = consensus.ParseMembers(raw)
-		if err != nil {
-			return consensus.Config{}, err
-		}
-	} else {
-		members = []consensus.Member{{
-			ID:       nodeID,
-			HTTPAddr: httpAddr,
-			RaftAddr: advertiseAddr,
-		}}
-		// Single-node default bootstraps automatically on a fresh data directory.
-		if strings.TrimSpace(env("BOOTSTRAP")) == "" {
-			bootstrap = true
+		if members[m.ID].ClusterID != m.ClusterID {
+			return "", "", raft.Membership{}, errors.New("local configuration differs from deployment")
 		}
 	}
-
-	cfg := consensus.Config{
-		NodeID:        nodeID,
-		HTTPAddr:      httpAddr,
-		RaftAddr:      raftAddr,
-		AdvertiseAddr: advertiseAddr,
-		DataDir:       dataDir,
-		Bootstrap:     bootstrap,
-		Members:       members,
-	}
-	if err := cfg.Validate(); err != nil {
-		return consensus.Config{}, err
-	}
-	return cfg, nil
+	return path, port, m, nil
 }
 
-// checkDataDir ensures dataDir is missing or a directory and verifies that
-// expected database files, if present, are regular files.
-func checkDataDir(dir string) error {
-	info, err := os.Lstat(dir)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if !info.IsDir() {
-		return fmt.Errorf("data dir %s must be a directory", dir)
-	}
-	for _, name := range []string{kvDBFile, consensus.RaftDBFile, kvDBFile + ".snap"} {
-		p := filepath.Join(dir, name)
-		fi, err := os.Lstat(p)
+// A partially restored directory must never be mistaken for a fresh voter.
+func checkFiles(path string) error {
+	found := 0
+	emptyWALOnly := false
+	hasSnap := false
+	for _, suffix := range []string{"", ".raft", ".snap"} {
+		info, err := os.Lstat(path + suffix)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
 		if err != nil {
 			return err
 		}
-		if !fi.Mode().IsRegular() {
-			return fmt.Errorf("expected regular file %s", p)
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("expected regular file %s", path+suffix)
+		}
+		if suffix == ".snap" {
+			hasSnap = true
+			if found == 0 {
+				return errors.New("orphan snapshot, restore complete files or migrate offline")
+			}
+		} else {
+			if suffix == "" && info.Size() == 0 {
+				emptyWALOnly = true
+			}
+			found++
 		}
 	}
-	snapDir := filepath.Join(dir, consensus.SnapshotsDir)
-	if fi, err := os.Lstat(snapDir); err == nil {
-		if !fi.IsDir() {
-			return fmt.Errorf("expected directory %s", snapDir)
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
+	if found == 1 && emptyWALOnly && !hasSnap {
+		return nil
+	}
+	if found != 0 && found != 2 {
+		return errors.New("incomplete KV and Raft files, restore complete files or migrate offline")
 	}
 	return nil
 }
