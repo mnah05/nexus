@@ -217,6 +217,7 @@ func (n *Node) replicateToPeer(peer string) {
 
 	// Send one entry at a time to keep RPC sizes bounded.
 	// We can introduce batching later.
+	//IMPORTANT:this is where missing logs goes to new nodes at every heatbeat
 	var entries []Entry
 
 	if next <= n.lastLogIndex() {
